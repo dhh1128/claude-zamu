@@ -1672,7 +1672,7 @@ def tell(plan: Plan, plan_dir: Path, world: World, item_or_wid: str, text: str) 
         if exists is None:
             raise EngineError(f"could not check pane {pane} for worker {wid}; nothing sent.")
 
-    ok, note = world.coord.msg(repo, address, text)
+    ok, note = world.coord.msg(repo, address, text, worker=True)
     # A race after the board read can make session-coord's unregistered path return success
     # for a direct send or held mail. Only its registered-inbox confirmation counts here.
     if not ok or not note.startswith("filed for "):
