@@ -20,12 +20,14 @@ class FakeCoord:
         self.rows = rows
         self.result = result
         self.sent = []
+        self.worker_flags = []
 
     def board(self, repo):
         return self.rows
 
-    def msg(self, repo, target, message):
+    def msg(self, repo, target, message, worker=False):
         self.sent.append((repo, target, message))
+        self.worker_flags.append(worker)
         return self.result
 
 
@@ -203,3 +205,48 @@ def test_coord_reports_filed_mail_even_when_doorbell_refusal_is_on_stderr():
                   binary="session-coord")
 
     assert coord.msg("/r", "sid-1", "Hello") == (True, "filed for worker")
+
+
+# A PM's rings to its own workers are charged to session-coord's per-worker budget, not to the
+# PM's ordinary three an hour (2026-11-12): a merge sequence spent that budget on two workers
+# and left the PM unable to ring a peer or give a worker its go signal.
+
+def test_tell_charges_the_per_worker_budget(setup):
+    recorded(setup, "claude", "sid-1", "%5")
+    coord = FakeCoord([{"session_id": "sid-1", "pane": "%5", "engine": "claude"}])
+    plan, d = setup
+    engine.tell(plan, d, engine.World(coord=coord, now=lambda: NOW,
+                                      pane_exists=lambda pane: True), "a", "go: merge now")
+    assert coord.worker_flags == [True]
+
+
+def test_coord_passes_worker_to_session_coord():
+    seen = []
+    coord = Coord(run=lambda argv: seen.append(argv) or (0, "filed for worker", ""),
+                  binary="session-coord")
+    assert coord.msg("/r", "sid-1", "Hello", worker=True)[0]
+    assert seen == [["session-coord", "msg", "--repo", "/r", "--worker", "sid-1", "Hello"]]
+
+
+def test_coord_omits_worker_by_default():
+    seen = []
+    coord = Coord(run=lambda argv: seen.append(argv) or (0, "filed for x", ""),
+                  binary="session-coord")
+    coord.msg("/r", "pm", "digest")
+    assert "--worker" not in seen[0]
+
+
+def test_an_older_session_coord_without_worker_still_delivers():
+    # The installed plugin can lag this repo. An argparse refusal of the flag files nothing,
+    # so retrying without it cannot deliver twice; it only costs the PM's ordinary budget.
+    seen = []
+
+    def run(argv):
+        seen.append(argv)
+        if "--worker" in argv:
+            return 2, "", "session-coord: error: unrecognized arguments: --worker"
+        return 0, "filed for worker", ""
+
+    coord = Coord(run=run, binary="session-coord")
+    assert coord.msg("/r", "sid-1", "Hello", worker=True) == (True, "filed for worker")
+    assert len(seen) == 2 and "--worker" not in seen[1]

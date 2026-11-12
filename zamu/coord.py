@@ -109,8 +109,15 @@ class Coord:
         # from being recorded as an escalation that happened.
         return False, (err or out).strip() or f"session-coord exited {rc}"
 
-    def msg(self, repo: str, target: str, text: str) -> tuple[bool, str]:
-        r = self._call(["msg", "--repo", repo, target, text])
+    def msg(self, repo: str, target: str, text: str, worker: bool = False) -> tuple[bool, str]:
+        """`worker` charges the doorbell to session-coord's per-worker budget, three an hour for
+        each worker, so a PM's rings to its workers leave its own budget for peers (2026-11-12).
+        An older session-coord refuses the flag at argument parsing, before anything is filed,
+        so retrying without it cannot deliver twice."""
+        argv = ["msg", "--repo", repo] + (["--worker"] if worker else []) + [target, text]
+        r = self._call(argv)
+        if worker and r is not None and r[0] != 0 and "--worker" in (r[2] or ""):
+            r = self._call(["msg", "--repo", repo, target, text])
         if r is None:
             return False, "session-coord could not be run"
         rc, out, err = r
