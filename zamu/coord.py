@@ -116,7 +116,7 @@ class Coord:
         so retrying without it cannot deliver twice."""
         argv = ["msg", "--repo", repo] + (["--worker"] if worker else []) + [target, text]
         r = self._call(argv)
-        if worker and r is not None and r[0] != 0 and "--worker" in (r[2] or ""):
+        if worker and r is not None and r[0] == 2 and _rejects_worker_flag(r[2] or ""):
             r = self._call(["msg", "--repo", repo, target, text])
         if r is None:
             return False, "session-coord could not be run"
@@ -147,3 +147,15 @@ class Coord:
         if out.startswith("merge: held by "):
             return True
         return None
+
+
+def _rejects_worker_flag(stderr: str) -> bool:
+    """argparse's own refusal of the flag, and nothing else. Matching any stderr that mentioned
+    `--worker` let an operational error whose text held a path like `/tmp/pr--worker` trigger
+    the retry (hostile pass, 2026-11-12)."""
+    for line in stderr.splitlines():
+        m = re.match(r"session-coord(?: \w+)?: error: unrecognized arguments: (.*)$", line)
+        if m and "--worker" in m.group(1).split():
+            return True
+    return False
+

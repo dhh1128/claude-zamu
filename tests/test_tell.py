@@ -250,3 +250,15 @@ def test_an_older_session_coord_without_worker_still_delivers():
     coord = Coord(run=run, binary="session-coord")
     assert coord.msg("/r", "sid-1", "Hello", worker=True) == (True, "filed for worker")
     assert len(seen) == 2 and "--worker" not in seen[1]
+
+
+def test_an_operational_error_naming_worker_is_not_retried():
+    seen = []
+
+    def run(argv):
+        seen.append(argv)
+        return 75, "", "session-coord: lock held on /tmp/pr--worker"
+
+    coord = Coord(run=run, binary="session-coord")
+    ok, _ = coord.msg("/r", "sid-1", "Hello", worker=True)
+    assert not ok and len(seen) == 1
