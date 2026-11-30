@@ -534,12 +534,10 @@ def pulse(plan: Plan, plan_dir: Path, cfg: Config, world: World,
         _check_idle_workers(plan, plan_dir, doc, idle_proofs, now)
 
         changes += _pins(plan, plan_dir, doc, pin_values, now)
-        pr_act: list[tuple[str, str, list[str]]] = []
+        pr_owed: list[tuple[str, str, str, str]] = []
         if pr_reads is not None:
-            pr_changes, pr_act = prwatch.apply(doc, pr_reads, now, cfg.pr_stale_days, _iso(now))
+            pr_changes, pr_owed = _apply_prs(plan_dir, doc, pr_reads, cfg, now)
             changes += pr_changes
-            for line in pr_changes:
-                _event(plan_dir, now, line.partition(":")[0], "pr", line=line.partition(": ")[2])
         _ready_since(plan, doc, graph.states(plan, doc), now)
         _record_nags(plan, plan_dir, doc, now)
         if cfg.escalate == "session-coord":
@@ -557,8 +555,8 @@ def pulse(plan: Plan, plan_dir: Path, cfg: Config, world: World,
         pm = dict(doc.get("pm", {}))
     for outcome, line in messages:
         _message_pm(pm, world, plan.name, outcome, line)
-    if pr_act and cfg.pr_tell_workers:
-        _tell_pr_news(plan, plan_dir, world, pr_act)
+    if pr_owed and cfg.pr_tell_workers:
+        _tell_pr_news(plan, plan_dir, world, pr_owed)
     parked = park_due(plan, plan_dir, cfg, world)
     if notify_parks:
         for change in parked:
@@ -567,22 +565,44 @@ def pulse(plan: Plan, plan_dir: Path, cfg: Config, world: World,
     return {"changes": changes}
 
 
+def _apply_prs(plan_dir: Path, doc: dict[str, Any], reads: dict[str, Any], cfg: Config,
+               now: dt.datetime) -> tuple[list[str], list[tuple[str, str, str, str]]]:
+    lines, events, owed = prwatch.apply(doc, reads, now, cfg.pr_stale_days, _iso(now))
+    for iid, line in events:
+        _event(plan_dir, now, iid, "pr", line=line)
+    return lines, owed
+
+
+def pr_check(plan: Plan, plan_dir: Path, cfg: Config, world: World) -> list[str]:
+    """Read every watched PR now, without the rest of a pulse."""
+    now = world.now()
+    snap = store.read(plan_dir)
+    reads = prwatch.read_all(plan, snap, graph.states(plan, snap), world.oracle_run, str(plan_dir))
+    with store.transaction(plan_dir) as doc:
+        lines, owed = _apply_prs(plan_dir, doc, reads, cfg, now)
+    if owed and cfg.pr_tell_workers:
+        _tell_pr_news(plan, plan_dir, world, owed)
+    return lines
+
+
 def _tell_pr_news(plan: Plan, plan_dir: Path, world: World,
-                  act: list[tuple[str, str, list[str]]]) -> None:
-    """Tell each live worker what changed on its PR. A worker that cannot be told is left to
-    the PM, whose board says `tell its worker`; nothing is retried behind its back."""
-    by_item: dict[str, dict[str, list[str]]] = {}
-    for r, phrase, items in act:
-        for iid in items:
-            by_item.setdefault(iid, {}).setdefault(r, []).append(phrase)
+                  owed: list[tuple[str, str, str, str]]) -> None:
+    """Tell each live worker the PR news it has not yet been told. A worker that cannot be told
+    keeps the news owed: the board says `tell its worker`, and the next pass tries again."""
+    by_item: dict[str, list[tuple[str, str, str, str]]] = {}
+    for entry in owed:
+        by_item.setdefault(entry[1], []).append(entry)
     doc = store.read(plan_dir)
-    told: list[tuple[str, str]] = []
-    for iid, refs in by_item.items():
+    told: list[tuple[str, str, str, str]] = []
+    for iid, entries in by_item.items():
         rec = doc.get("items", {}).get(iid, {})
-        if plan.items[iid].kind != "build" or rec.get("worker") != "live":
+        if iid not in plan.items or plan.items[iid].kind != "build" or rec.get("worker") != "live":
             continue
+        refs: dict[str, list[str]] = {}
+        for r, _i, _at, line in entries:
+            refs.setdefault(r, []).append(line)
         text = "zamu: your pull request changed. " + " ".join(
-            f"{r}: {'; '.join(ps)}." for r, ps in refs.items()) + (
+            f"{r}: {'; '.join(ls)}." for r, ls in refs.items()) + (
             " Read it (gh pr view <n> -R <owner/repo> --comments), act on what is yours to act on, "
             "and report what you did with `zamu report`.")
         try:
@@ -591,14 +611,10 @@ def _tell_pr_news(plan: Plan, plan_dir: Path, world: World,
             with store.locked(plan_dir):
                 _event(plan_dir, world.now(), iid, "pr_tell_failed", why=str(e)[:160])
             continue
-        told += [(iid, r) for r in refs]
+        told += entries
     if told:
         with store.transaction(plan_dir) as doc:
-            for iid, r in told:
-                for n in doc.get("prs", {}).get(r, {}).get("news", []):
-                    told_to = n.setdefault("told", []) if n.get("act") else None
-                    if told_to is not None and iid not in told_to:
-                        told_to.append(iid)
+            prwatch.mark_told(doc, told)
 
 
 def pr_ack(plan: Plan, plan_dir: Path, world: World, target: str) -> str:

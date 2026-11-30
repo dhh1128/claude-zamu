@@ -40,6 +40,7 @@ from .launch import LaunchError
 from .plan import PlanError, load
 
 DIGITS = re.compile(r"\d+")
+PR_TAIL = re.compile(r"; (worker told|tell [^;]*|`zamu prs --ack [^`]*` once handled)$")
 BUSY_LINE = "launches wait, the box is busy: "
 BUSY_REPEAT = dt.timedelta(hours=1)
 
@@ -48,6 +49,9 @@ def key(line: str) -> str:
     """Stable attention identity despite changing queue members, ages, or pane quotes."""
     if line.startswith("merges queue in "):
         return line.partition(": ")[0]
+    if PR_TAIL.search(line):
+        # Who has been told changes as delivery happens; the news itself is the identity.
+        line = PR_TAIL.sub("", line)
     if ": pane quiet " in line:
         line = line.split("; last visible: ", 1)[0]
     return DIGITS.sub("#", line)
@@ -159,7 +163,7 @@ def finish_tick(t: Tick, plan, plan_dir: Path, cfg: config.Config,
                 # A pre-upgrade watcher may have recorded the old full-line key.
                 if gained and DIGITS.sub("#", a) not in seen:
                     t.attention.append(a)
-            elif k not in seen and not any(c and a.startswith(c) for c in t.changes):
+            elif k not in seen and a not in t.changes:
                 t.attention.append(a)
         watch_state["notified"] = sorted(current)
         watch_state["merge_members"] = queues

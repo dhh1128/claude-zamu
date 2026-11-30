@@ -94,7 +94,7 @@ watch_prs = ["org/upstream#5"]
 watch_prs = ["https://github.com/org/lib/pull/88"]
 ```
 
-A review or comment from anyone but zamu's own gh account and bots, CI turning red (or green again), the head moving to someone else's commit, a merge, a close, a draft toggle, a conflict with the base, and a week without activity are each reported once: to the PM through the watcher, on the board until the item's worker reports again (or `zamu prs --ack`), and, when the worker is live and should act, to the worker through `zamu tell`. The watcher reads them every `pr_watch_minutes` with one GraphQL query per repo. A PR that cannot be read twice running is reported once as unreadable.
+A review or comment from anyone but zamu's own gh account and bots, CI turning red (or green again), the head moving to someone else's commit, a merge, a close, a draft toggle, a conflict with the base, and a week without activity are each reported once to the PM through the watcher. Those a worker should act on (reviews, comments, red CI, a conflict, a close, someone else's push) also stay on the board until the item's worker reports again or the PM runs `zamu prs --ack`, and go to the worker through `zamu tell` when it is live; a tell that fails is tried again next pass. The watcher reads them every `pr_watch_minutes` with one GraphQL query per repo. A PR that cannot be read twice running is reported once as unreadable.
 
 Oracles are `pr:owner/repo#N` (merged), `cmd:<shell>` (exits 0), `file:<path>` (exists), or `manual` (closed with `zamu mark`). A list means all must hold. Cycles, dangling dependencies and malformed oracles are refused when the plan loads.
 

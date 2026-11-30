@@ -310,3 +310,90 @@ def test_prs_command_lists_checks_and_acks(plan_dir, monkeypatch, capsys):
     assert cli.main(["prs", "--plan", "p", "--ack", "a"]) == 0
     assert cli.main(["prs", "--plan", "p"]) == 0
     assert "open:" not in capsys.readouterr().out
+
+
+# --- findings from the first hostile review -------------------------------------------------
+
+class FlakyCoord(FakeCoord):
+    """Live on the board, but the inbox refuses the first `fail` tells."""
+
+    def __init__(self, fail):
+        super().__init__(live=True)
+        self.fail = fail
+
+    def msg(self, repo, target, text, worker=False):
+        if worker and self.fail:
+            self.fail -= 1
+            self.msgs.append((target, text, "refused"))
+            return False, "inbox unavailable"
+        return super().msg(repo, target, text, worker)
+
+
+def test_a_failed_tell_is_retried_and_only_what_was_sent_counts_as_told(plan_dir):
+    coord = FlakyCoord(fail=1)
+    gh = GH(node(reviews={"nodes": [review("r2", "akorzan", "CHANGES_REQUESTED", "2026-11-28T09:00:00Z")]}))
+    plan = reviewing(plan_dir, coord, gh)
+    engine.pulse(plan, plan_dir, config.load(), world(gh, coord, T0))
+    attention = render.summary(plan, store.read(plan_dir), config.load(), T0)["attention"]
+    assert any("requested changes" in a and "tell its worker" in a for a in attention)
+
+    later = T0 + dt.timedelta(hours=1)
+    engine.pulse(plan, plan_dir, config.load(), world(gh, coord, later))
+    delivered = [m for m in coord.msgs if m[2] is True]
+    assert len(delivered) == 1 and "akorzan requested changes" in delivered[0][1]
+    attention = render.summary(plan, store.read(plan_dir), config.load(), later)["attention"]
+    assert any("requested changes" in a and "worker told" in a for a in attention)
+    # Told once is enough: the next pass does not repeat it.
+    engine.pulse(plan, plan_dir, config.load(), world(gh, coord, later + dt.timedelta(hours=1)))
+    assert len([m for m in coord.msgs if m[2] is True]) == 1
+
+
+def test_first_sight_without_a_report_looks_back_a_day(plan_dir):
+    (plan_dir / "plan.toml").write_text(
+        '[items.a]\ntitle="A"\nkind="external"\noracle="pr:Org/Lib#360"\n')
+    plan = load(plan_dir)
+    gh = GH(node(comments={"nodes": [comment("c0", "sam", "2026-11-20T00:00:00Z"),
+                                     comment("c1", "sam", "2026-11-28T10:02:00Z")]}))
+    got = engine.pulse(plan, plan_dir, config.load(), world(gh, FakeCoord(), T0))
+    assert [c for c in got["changes"] if "PR" in c] == ["a: PR org/lib#360 sam commented"]
+
+
+def test_a_malformed_answer_is_unreadable_and_does_not_stop_the_pulse(plan_dir):
+    coord = FakeCoord()
+    gh = GH(node(reviews={"nodes": [{"id": "r1", "state": "APPROVED", "submittedAt": 7,
+                                     "author": {"login": "x"}, "comments": None}]},
+                 commits="nonsense"))
+    plan = reviewing(plan_dir, coord, gh)
+    for h in range(2):
+        got = engine.pulse(plan, plan_dir, config.load(), world(gh, coord, T0 + dt.timedelta(hours=h)))
+    assert any("unreadable: unexpected answer" in c for c in got["changes"])
+    assert store.read(plan_dir)["pr_watch"]["last_pass"]
+
+
+def test_no_viewer_is_a_failed_read():
+    run = lambda a, c, t: (0, json.dumps({"data": {"repository": {"p1": node()}}}))
+    viewer, got = prwatch.fetch("o/r", [1], run)
+    assert viewer == "" and "which account" in got[1]
+
+
+def test_refs_are_case_insensitive():
+    assert prwatch.refs_in("see https://github.com/Org/Lib/pull/3") == ["org/lib#3"]
+    assert prwatch.ref("Org/Lib#3") == "org/lib#3"
+
+
+def test_each_owner_must_be_told_or_report(plan_dir):
+    (plan_dir / "plan.toml").write_text(
+        '[items.a]\ntitle="A"\nkind="build"\nrepo="/r"\noracle="pr:org/lib#360"\n'
+        '[items.b]\ntitle="B"\nkind="build"\nrepo="/r"\noracle="manual"\nwatch_prs=["org/lib#360"]\n')
+    plan = load(plan_dir)
+    coord = FakeCoord()
+    with store.transaction(plan_dir) as doc:
+        doc["items"]["a"] = {"state": "running", "session": "sid-1", "pane": "%5",
+                             "engine": "claude", "worker": "live"}
+        doc["items"]["b"] = {"state": "running", "session": "sid-9", "pane": "%9",
+                             "engine": "claude", "worker": "dead"}
+    gh = GH(node(comments={"nodes": [comment("c1", "sam", "2026-11-28T11:00:00Z")]}))
+    engine.pulse(plan, plan_dir, config.load(), world(gh, coord, T0))
+    attention = render.summary(plan, store.read(plan_dir), config.load(), T0)["attention"]
+    assert any(a.startswith("a,b: PR org/lib#360 sam commented") and a.endswith("tell b")
+               for a in attention)

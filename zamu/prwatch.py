@@ -47,11 +47,12 @@ def ref(spec: str) -> str | None:
     """`owner/repo#N` for a PR URL or short form, else None."""
     s = spec.strip()
     m = oracles.PR_URL.match(s) or oracles.PR_SHORT.match(s)
-    return f"{m.group(1)}#{m.group(2)}" if m else None
+    return f"{m.group(1).lower()}#{m.group(2)}" if m else None
 
 
 def refs_in(text: str) -> list[str]:
-    return [f"{m.group(1)}#{m.group(2)}" for m in PR_IN_TEXT.finditer(text or "")]
+    # GitHub names are case-insensitive; one spelling per PR keeps one record and one tell.
+    return [f"{m.group(1).lower()}#{m.group(2)}" for m in PR_IN_TEXT.finditer(text or "")]
 
 
 def split(r: str) -> tuple[str, int]:
@@ -99,15 +100,20 @@ def fetch(repo: str, numbers: list[int], run: oracles.Runner,
         body = json.loads(out or "")
     except ValueError:
         return "", {n: f"gh exited {rc} with no readable answer" for n in numbers}
-    data = body.get("data") or {}
-    errs = "; ".join(e.get("message", "") for e in body.get("errors") or [])[:160]
+    body = body if isinstance(body, dict) else {}
+    data = body.get("data") if isinstance(body.get("data"), dict) else {}
+    errors = body.get("errors") if isinstance(body.get("errors"), list) else []
+    errs = "; ".join(str(e.get("message", "")) for e in errors if isinstance(e, dict))[:160]
     repo_node = data.get("repository")
-    if repo_node is None:
+    if not isinstance(repo_node, dict):
         why = errs or f"gh exited {rc}"
         return "", {n: f"repository unreadable: {why}" for n in numbers}
-    viewer = (data.get("viewer") or {}).get("login", "")
-    return viewer, {n: repo_node.get(f"p{n}") or f"PR unreadable: {errs or 'not found'}"
-                    for n in numbers}
+    viewer = (data.get("viewer") or {}).get("login", "") if isinstance(data.get("viewer"), dict) else ""
+    if not viewer:
+        # Without it the worker's own replies would read as a reviewer's.
+        return "", {n: "gh did not say which account it runs as" for n in numbers}
+    return viewer, {n: repo_node[f"p{n}"] if isinstance(repo_node.get(f"p{n}"), dict)
+                    else f"PR unreadable: {errs or 'not found'}" for n in numbers}
 
 
 def _is_bot(author: dict | None) -> bool:
@@ -127,9 +133,13 @@ def snapshot(node: dict) -> dict[str, Any]:
         n = (rv.get("comments") or {}).get("totalCount", 0)
         verb = {"APPROVED": "approved", "CHANGES_REQUESTED": "requested changes"}.get(
             rv.get("state"), "reviewed")
+        if not rv.get("id"):
+            continue
         events.append({"id": rv["id"], "at": rv.get("submittedAt") or "", "author": rv.get("author"),
                        "what": verb + (f" with {n} inline comment{'s' if n != 1 else ''}" if n else "")})
     for c in (node.get("comments") or {}).get("nodes") or []:
+        if not c.get("id"):
+            continue
         events.append({"id": c["id"], "at": c.get("createdAt") or "", "author": c.get("author"),
                        "what": "commented"})
     return {
@@ -176,7 +186,7 @@ def changes(old: dict[str, Any] | None, new: dict[str, Any], viewer: str,
             continue
         fresh.append(e)
     for e in sorted(fresh, key=lambda e: e["at"]):
-        out.append((f"{e['author']['login']} {e['what']}", True))
+        out.append((f"{e['author'].get('login') or 'someone'} {e['what']}", True))
 
     state = new["state"]
     if state != old.get("state") and (not first or state != "OPEN"):
@@ -193,7 +203,8 @@ def changes(old: dict[str, Any] | None, new: dict[str, Any], viewer: str,
             out.append(("conflicts with its base", True))
         if (not first and new["head"] and old.get("head") and new["head"] != old["head"]
                 and new["head_author"] and new["head_author"] != viewer):
-            out.append((f"head moved to {new['head'][:8]} by {new['head_author']}", True))
+            bot = _is_bot({"login": new["head_author"]})
+            out.append((f"head moved to {new['head'][:8]} by {new['head_author']}", not bot))
         ci_old = old.get("ci", "")
         if new["ci"] in ("FAILURE", "ERROR") and (ci_old != new["ci"] or new["head"] != old.get("head")):
             out.append((f"CI failing on {new['head'][:8]}", True))
@@ -220,6 +231,9 @@ def changes(old: dict[str, Any] | None, new: dict[str, Any], viewer: str,
 
 # --- the pass, as pulse runs it -------------------------------------------------------------
 
+FIRST_SIGHT_LOOKBACK = dt.timedelta(hours=24)
+
+
 def due(doc: dict[str, Any], minutes: float, now: dt.datetime) -> bool:
     last = _parse(doc.get("pr_watch", {}).get("last_pass", ""))
     return last is None or now - last >= dt.timedelta(minutes=minutes)
@@ -241,23 +255,47 @@ def read_all(plan, doc: dict[str, Any], sts: dict[str, str], run: oracles.Runner
     return {"owners": owners, "results": results}
 
 
+def _last_report(doc: dict[str, Any], iid: str) -> dt.datetime | None:
+    return _parse(doc.get("items", {}).get(iid, {}).get("last_report", ""))
+
+
 def _since(doc: dict[str, Any], items: list[str]) -> dt.datetime | None:
-    times = [_parse(doc.get("items", {}).get(i, {}).get("last_report", "")) for i in items]
-    times = [t for t in times if t]
+    times = [t for t in (_last_report(doc, i) for i in items) if t]
     return max(times) if times else None
 
 
+def pending(n: dict, iid: str, doc: dict[str, Any]) -> bool:
+    """Whether item `iid` (or the plan, for "") still owes attention to this piece of news."""
+    if not n.get("act") or n.get("acked") or iid in n.get("acked_by", []):
+        return False
+    if not iid:
+        return True
+    last, at = _last_report(doc, iid), _parse(n.get("at", ""))
+    return not (last and at and last > at)
+
+
 def apply(doc: dict[str, Any], reads: dict[str, Any], now: dt.datetime, stale_days: float,
-          iso: str) -> tuple[list[str], list[tuple[str, str, list[str]]]]:
-    """Inside the plan lock. Returns (change lines, [(ref, phrase, owning items)] the worker
-    should act on)."""
+          iso: str) -> tuple[list[str], list[tuple[str, str]], list[tuple[str, str, str, str]]]:
+    """Inside the plan lock. Returns (change lines, [(item or "", event line)],
+    [(ref, item, news time, phrase)] still owed to a worker that has not been told).
+
+    The last list covers every untold piece of news, not just this pass's, so a tell that
+    failed is retried on the next pass rather than forgotten.
+    """
     prs = doc.setdefault("prs", {})
     out: list[str] = []
-    act: list[tuple[str, str, list[str]]] = []
+    events: list[tuple[str, str]] = []
     for r, (viewer, got) in reads["results"].items():
         items = reads["owners"].get(r, [])
         who = ",".join(items) or "plan"
         old = prs.get(r)
+        base = None if old is None or "state" not in old else old
+        if not isinstance(got, str):
+            try:
+                since = _since(doc, items) or now - FIRST_SIGHT_LOOKBACK
+                phrases, rec = changes(base, snapshot(got), viewer, since, now, stale_days)
+            except (KeyError, TypeError, AttributeError, ValueError, IndexError) as e:
+                got = f"unexpected answer from GitHub: {e.__class__.__name__}: {e}"[:160]
         if isinstance(got, str):
             rec = prs.setdefault(r, {})
             rec["items"] = items
@@ -266,27 +304,32 @@ def apply(doc: dict[str, Any], reads: dict[str, Any], now: dt.datetime, stale_da
             if rec["fails"] >= FAIL_THRESHOLD and not rec.get("unreadable_said"):
                 rec["unreadable_said"] = iso
                 out.append(f"{who}: PR {r} unreadable: {got}")
+                events += [(i, f"PR {r} unreadable: {got}") for i in items or [""]]
             continue
-        base = None if old is None or "state" not in old else old
-        phrases, rec = changes(base, snapshot(got), viewer, _since(doc, items), now, stale_days)
         rec["items"] = items
         rec["checked"] = iso
         news = list((old or {}).get("news", []))
         for phrase, should_act in phrases:
             out.append(f"{who}: PR {r} {phrase}")
+            events += [(i, f"PR {r} {phrase}") for i in items or [""]]
             news.append({"at": iso, "line": phrase, "act": should_act})
-            if should_act and items:
-                act.append((r, phrase, items))
         rec["news"] = news[-10:]
         prs[r] = rec
     doc.setdefault("pr_watch", {})["last_pass"] = iso
-    return out, act
+    owed = [(r, iid, n["at"], n["line"])
+            for r, items in reads["owners"].items() for iid in items
+            for n in prs.get(r, {}).get("news", [])
+            if iid not in n.get("told", []) and pending(n, iid, doc)]
+    return out, events, owed
 
 
-def _open_news(rec: dict[str, Any], doc: dict[str, Any]) -> list[dict]:
-    since = _since(doc, rec.get("items", []))
-    return [n for n in rec.get("news", []) if n.get("act") and not n.get("acked")
-            and not (since and (_parse(n["at"]) or since) < since)]
+def mark_told(doc: dict[str, Any], told: list[tuple[str, str, str, str]]) -> None:
+    """Record delivery for exactly the news that was in the message, item by item."""
+    for r, iid, at, line in told:
+        for n in doc.get("prs", {}).get(r, {}).get("news", []):
+            if n.get("at") == at and n.get("line") == line:
+                if iid not in n.setdefault("told", []):
+                    n["told"].append(iid)
 
 
 def attention(plan, doc: dict[str, Any], sts: dict[str, str]) -> list[str]:
@@ -295,33 +338,42 @@ def attention(plan, doc: dict[str, Any], sts: dict[str, str]) -> list[str]:
     for r, rec in sorted(doc.get("prs", {}).items()):
         if r not in watching:
             continue
-        items = rec.get("items", [])
+        items = watching[r]
         head = f"{','.join(items)}: PR {r}" if items else f"PR {r}"
         if rec.get("unreadable_said") and rec.get("unreadable"):
             lines.append(f"{head} unreadable: {rec['unreadable'][:90]}")
-        news = _open_news(rec, doc)
-        if news:
-            what = "; ".join(n["line"] for n in news[-3:])
-            if not items:
-                tail = f"`zamu prs --ack {r}` once handled"
-            elif any(n.get("told") for n in news):
-                tail = "worker told"
-            else:
-                tail = "tell its worker"
-            lines.append(f"{head} {what}; {tail}")
+        owners = items or [""]
+        news = [n for n in rec.get("news", []) if any(pending(n, i, doc) for i in owners)]
+        if not news:
+            continue
+        what = "; ".join(n["line"] for n in news[-3:])
+        untold = sorted({i for n in news for i in items
+                         if pending(n, i, doc) and i not in n.get("told", [])})
+        if not items:
+            tail = f"`zamu prs --ack {r}` once handled"
+        elif untold:
+            tail = "tell its worker" if len(items) == 1 else f"tell {','.join(untold)}"
+        else:
+            tail = "worker told"
+        lines.append(f"{head} {what}; {tail}")
     return lines
 
 
 def ack(doc: dict[str, Any], target: str) -> int:
-    """Mark news handled for a PR ref, an item's PRs, or `all`. Returns how many."""
+    """Take handled news off the board: a PR ref or `all` for everyone, an item id for that
+    item only. Returns how many pieces of news it touched."""
     n = 0
     want = ref(target) or target
     for r, rec in doc.get("prs", {}).items():
-        if want in ("all", r) or want in rec.get("items", []):
-            for item in rec.get("news", []):
-                if item.get("act") and not item.get("acked"):
-                    item["acked"] = True
-                    n += 1
+        for item in rec.get("news", []):
+            if not item.get("act") or item.get("acked"):
+                continue
+            if want in ("all", r):
+                item["acked"] = True
+                n += 1
+            elif want in rec.get("items", []) and want not in item.get("acked_by", []):
+                item.setdefault("acked_by", []).append(want)
+                n += 1
     return n
 
 
@@ -339,7 +391,7 @@ def listing(plan, doc: dict[str, Any], sts: dict[str, str]) -> list[str]:
             bits += [f"ci {rec['ci'].lower()}"] if rec.get("ci") else []
             bits += ["conflicting"] if rec.get("mergeable") == "CONFLICTING" else []
             seen = " ".join(bits) + f", checked {rec.get('checked', '?')}"
-        news = _open_news(rec, doc)
+        news = [n for n in rec.get("news", []) if any(pending(n, i, doc) for i in items or [""])]
         tail = ("; open: " + "; ".join(n["line"] for n in news[-3:])) if news else ""
         out.append(f"{r}  ({who})  {seen}{tail}")
     return out

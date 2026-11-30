@@ -514,9 +514,7 @@ def cmd_prs(args) -> int:
         print(engine.pr_ack(plan, d, world(), args.ack))
         return 0
     if args.check:
-        with store.transaction(d) as doc:
-            doc.get("pr_watch", {}).pop("last_pass", None)
-        for line in engine.pulse(plan, d, config.load(), world())["changes"]:
+        for line in engine.pr_check(plan, d, config.load(), world()):
             print(line)
     doc = store.read(d)
     lines = prwatch.listing(plan, doc, graph.states(plan, doc))
@@ -702,7 +700,7 @@ def build_parser() -> argparse.ArgumentParser:
         ps.set_defaults(func=cmd_pm)
     s = sub.add_parser("prs", help="watched pull requests: what was last seen, and open changes")
     plan_arg(s)
-    s.add_argument("--check", action="store_true", help="read every watched PR now (runs a pulse)")
+    s.add_argument("--check", action="store_true", help="read every watched PR now")
     s.add_argument("--ack", metavar="PR|ITEM|all",
                    help="take a handled PR change off the board")
     s.set_defaults(func=cmd_prs)
