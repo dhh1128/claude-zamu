@@ -103,7 +103,7 @@ def fetch(repo: str, numbers: list[int], run: oracles.Runner,
     body = body if isinstance(body, dict) else {}
     data = body.get("data") if isinstance(body.get("data"), dict) else {}
     errors = body.get("errors") if isinstance(body.get("errors"), list) else []
-    errs = "; ".join(str(e.get("message", "")) for e in errors if isinstance(e, dict))[:160]
+    errs = "; ".join(str(e.get("message")) for e in errors if isinstance(e, dict))[:160]
     repo_node = data.get("repository")
     if not isinstance(repo_node, dict):
         why = errs or f"gh exited {rc}"
@@ -235,7 +235,7 @@ FIRST_SIGHT_LOOKBACK = dt.timedelta(hours=24)
 
 
 def due(doc: dict[str, Any], minutes: float, now: dt.datetime) -> bool:
-    last = _parse(doc.get("pr_watch", {}).get("last_pass", ""))
+    last = _parse(doc.get("pr_watch", {}).get("last_pass"))
     return last is None or now - last >= dt.timedelta(minutes=minutes)
 
 
@@ -256,12 +256,7 @@ def read_all(plan, doc: dict[str, Any], sts: dict[str, str], run: oracles.Runner
 
 
 def _last_report(doc: dict[str, Any], iid: str) -> dt.datetime | None:
-    return _parse(doc.get("items", {}).get(iid, {}).get("last_report", ""))
-
-
-def _since(doc: dict[str, Any], items: list[str]) -> dt.datetime | None:
-    times = [t for t in (_last_report(doc, i) for i in items) if t]
-    return max(times) if times else None
+    return _parse(doc.get("items", {}).get(iid, {}).get("last_report"))
 
 
 def pending(n: dict, iid: str, doc: dict[str, Any]) -> bool:
@@ -270,7 +265,7 @@ def pending(n: dict, iid: str, doc: dict[str, Any]) -> bool:
         return False
     if not iid:
         return True
-    last, at = _last_report(doc, iid), _parse(n.get("at", ""))
+    last, at = _last_report(doc, iid), _parse(n.get("at"))
     return not (last and at and last > at)
 
 
@@ -292,7 +287,9 @@ def apply(doc: dict[str, Any], reads: dict[str, Any], now: dt.datetime, stale_da
         base = None if old is None or "state" not in old else old
         if not isinstance(got, str):
             try:
-                since = _since(doc, items) or now - FIRST_SIGHT_LOOKBACK
+                # The oldest owner's view: news any owner has not seen must survive first sight.
+                since = min([_last_report(doc, i) or now - FIRST_SIGHT_LOOKBACK for i in items]
+                            or [now - FIRST_SIGHT_LOOKBACK])
                 phrases, rec = changes(base, snapshot(got), viewer, since, now, stale_days)
             except (KeyError, TypeError, AttributeError, ValueError, IndexError) as e:
                 got = f"unexpected answer from GitHub: {e.__class__.__name__}: {e}"[:160]
@@ -312,9 +309,15 @@ def apply(doc: dict[str, Any], reads: dict[str, Any], now: dt.datetime, stale_da
         for phrase, should_act in phrases:
             out.append(f"{who}: PR {r} {phrase}")
             events += [(i, f"PR {r} {phrase}") for i in items or [""]]
+            # The time zamu learned of it, not the review's: a worker report in between does not
+            # show the worker saw it, so only a report after this point clears it.
             news.append({"at": iso, "line": phrase, "act": should_act})
-        rec["news"] = news[-10:]
+        # Keep the newest ten, and anything still owed to someone however old.
+        rec["news"] = [n for k, n in enumerate(news) if k >= len(news) - 10
+                       or any(pending(n, i, doc) for i in items or [""])]
         prs[r] = rec
+    for r in [r for r, rec in prs.items() if rec.get("items") and r not in reads["owners"]]:
+        del prs[r]  # its items finished; a plan-level record stays, to remember it closed
     doc.setdefault("pr_watch", {})["last_pass"] = iso
     owed = [(r, iid, n["at"], n["line"])
             for r, items in reads["owners"].items() for iid in items

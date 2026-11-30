@@ -397,3 +397,37 @@ def test_each_owner_must_be_told_or_report(plan_dir):
     attention = render.summary(plan, store.read(plan_dir), config.load(), T0)["attention"]
     assert any(a.startswith("a,b: PR org/lib#360 sam commented") and a.endswith("tell b")
                for a in attention)
+
+
+# --- findings from the second hostile review ------------------------------------------------
+
+def test_first_sight_uses_the_oldest_owner_report(plan_dir):
+    (plan_dir / "plan.toml").write_text(
+        '[items.a]\ntitle="A"\nkind="external"\noracle="pr:org/lib#360"\n'
+        '[items.b]\ntitle="B"\nkind="external"\noracle="manual"\nwatch_prs=["org/lib#360"]\n')
+    plan = load(plan_dir)
+    with store.transaction(plan_dir) as doc:
+        doc["items"]["a"] = {"last_report": "2026-11-01T00:00:00Z"}
+        doc["items"]["b"] = {"last_report": "2026-11-28T00:00:00Z"}
+    gh = GH(node(comments={"nodes": [comment("c1", "sam", "2026-11-15T00:00:00Z")]}))
+    got = engine.pulse(plan, plan_dir, config.load(), world(gh, FakeCoord(), T0))
+    assert "a,b: PR org/lib#360 sam commented" in got["changes"]
+
+
+def test_watch_keys_keep_pr_numbers_and_drop_the_delivery_tail():
+    from zamu import watch
+    a = watch.key("a: PR org/lib#360 sam commented; tell its worker")
+    assert a == watch.key("a: PR org/lib#360 sam commented; worker told")
+    assert a != watch.key("a: PR org/lib#361 sam commented; tell its worker")
+
+
+def test_finished_items_prs_are_forgotten_and_owed_news_outlives_the_cap(plan_dir):
+    coord = FakeCoord(live=False)
+    gh = GH(node(comments={"nodes": [comment(f"c{k}", "sam", f"2026-11-28T11:{k:02d}:00Z")
+                                     for k in range(12)]}))
+    plan = reviewing(plan_dir, coord, gh)
+    engine.pulse(plan, plan_dir, config.load(), world(gh, coord, T0))
+    assert len(store.read(plan_dir)["prs"]["org/lib#360"]["news"]) == 12
+    engine.mark(plan, plan_dir, world(gh, coord, T0), "a", "done", "landed")
+    engine.pulse(plan, plan_dir, config.load(), world(gh, coord, T0 + dt.timedelta(hours=1)))
+    assert "org/lib#360" not in store.read(plan_dir)["prs"]

@@ -50,8 +50,9 @@ def key(line: str) -> str:
     if line.startswith("merges queue in "):
         return line.partition(": ")[0]
     if PR_TAIL.search(line):
-        # Who has been told changes as delivery happens; the news itself is the identity.
-        line = PR_TAIL.sub("", line)
+        # Who has been told changes as delivery happens; the news itself is the identity, and
+        # its PR number is part of it, so digits stay.
+        return PR_TAIL.sub("", line)
     if ": pane quiet " in line:
         line = line.split("; last visible: ", 1)[0]
     return DIGITS.sub("#", line)
