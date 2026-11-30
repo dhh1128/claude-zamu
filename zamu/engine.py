@@ -19,7 +19,7 @@ from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any, Callable
 
-from . import budgets, graph, launch as launch_mod, oracles, pane as pane_mod, procs as procs_mod, store
+from . import budgets, graph, launch as launch_mod, oracles, pane as pane_mod, procs as procs_mod, prwatch, store
 from .config import Config, ConfigError, ModelSpec
 from .coord import Coord
 from .plan import Item, Plan
@@ -434,6 +434,10 @@ def pulse(plan: Plan, plan_dir: Path, cfg: Config, world: World,
         except Exception:  # noqa: BLE001 -- any failure to run is "could not look"
             pin_values[name] = None
 
+    pr_reads = None
+    if oracles_due and prwatch.due(snap, cfg.pr_watch_minutes, now):
+        pr_reads = prwatch.read_all(plan, snap, sts, world.oracle_run, str(plan_dir))
+
     idle_proofs = _idle_worker_proofs(plan, snap, world, now)
     budget_readings = _budget_readings(cfg, world) if cfg.budgets else {}
 
@@ -530,6 +534,12 @@ def pulse(plan: Plan, plan_dir: Path, cfg: Config, world: World,
         _check_idle_workers(plan, plan_dir, doc, idle_proofs, now)
 
         changes += _pins(plan, plan_dir, doc, pin_values, now)
+        pr_act: list[tuple[str, str, list[str]]] = []
+        if pr_reads is not None:
+            pr_changes, pr_act = prwatch.apply(doc, pr_reads, now, cfg.pr_stale_days, _iso(now))
+            changes += pr_changes
+            for line in pr_changes:
+                _event(plan_dir, now, line.partition(":")[0], "pr", line=line.partition(": ")[2])
         _ready_since(plan, doc, graph.states(plan, doc), now)
         _record_nags(plan, plan_dir, doc, now)
         if cfg.escalate == "session-coord":
@@ -547,12 +557,59 @@ def pulse(plan: Plan, plan_dir: Path, cfg: Config, world: World,
         pm = dict(doc.get("pm", {}))
     for outcome, line in messages:
         _message_pm(pm, world, plan.name, outcome, line)
+    if pr_act and cfg.pr_tell_workers:
+        _tell_pr_news(plan, plan_dir, world, pr_act)
     parked = park_due(plan, plan_dir, cfg, world)
     if notify_parks:
         for change in parked:
             _message_pm(pm, world, plan.name, change, change.partition(": ")[2])
     changes += parked
     return {"changes": changes}
+
+
+def _tell_pr_news(plan: Plan, plan_dir: Path, world: World,
+                  act: list[tuple[str, str, list[str]]]) -> None:
+    """Tell each live worker what changed on its PR. A worker that cannot be told is left to
+    the PM, whose board says `tell its worker`; nothing is retried behind its back."""
+    by_item: dict[str, dict[str, list[str]]] = {}
+    for r, phrase, items in act:
+        for iid in items:
+            by_item.setdefault(iid, {}).setdefault(r, []).append(phrase)
+    doc = store.read(plan_dir)
+    told: list[tuple[str, str]] = []
+    for iid, refs in by_item.items():
+        rec = doc.get("items", {}).get(iid, {})
+        if plan.items[iid].kind != "build" or rec.get("worker") != "live":
+            continue
+        text = "zamu: your pull request changed. " + " ".join(
+            f"{r}: {'; '.join(ps)}." for r, ps in refs.items()) + (
+            " Read it (gh pr view <n> -R <owner/repo> --comments), act on what is yours to act on, "
+            "and report what you did with `zamu report`.")
+        try:
+            tell(plan, plan_dir, world, iid, text)
+        except EngineError as e:
+            with store.locked(plan_dir):
+                _event(plan_dir, world.now(), iid, "pr_tell_failed", why=str(e)[:160])
+            continue
+        told += [(iid, r) for r in refs]
+    if told:
+        with store.transaction(plan_dir) as doc:
+            for iid, r in told:
+                for n in doc.get("prs", {}).get(r, {}).get("news", []):
+                    told_to = n.setdefault("told", []) if n.get("act") else None
+                    if told_to is not None and iid not in told_to:
+                        told_to.append(iid)
+
+
+def pr_ack(plan: Plan, plan_dir: Path, world: World, target: str) -> str:
+    """The PM has handled a PR change itself: take it off the board."""
+    with store.transaction(plan_dir) as doc:
+        n = prwatch.ack(doc, target)
+    if not n:
+        raise EngineError(f"nothing to acknowledge for {target!r}.")
+    with store.locked(plan_dir):
+        _event(plan_dir, world.now(), "", "pr_ack", target=target, count=n)
+    return f"acknowledged {n} PR change{'s' if n != 1 else ''} for {target}"
 
 
 def _liveness(rec: dict[str, Any], live: set[str] | None, world: World, now: dt.datetime,
@@ -1718,6 +1775,9 @@ def _apply_report(plan: Plan, plan_dir: Path, doc: dict[str, Any], iid: str, sta
         outcome = f"{iid} {state}"
     rec["last_report"] = _iso(now)
     rec["last_line"] = line
+    for r in prwatch.refs_in(line) + prwatch.refs_in(evidence):
+        if r not in rec.setdefault("prs", []):
+            rec["prs"].append(r)
     if evidence:
         _add_evidence(doc, rec, evidence, "worker report", now)
     _event(plan_dir, now, iid, "report", state=state, line=line, outcome=outcome,

@@ -66,6 +66,8 @@ class Item:
     nag_after_days: float = 0.0
     #: For a decision: hold the ask until this holds. "<item> waits > 21d", or a date.
     ask_when: str = ""
+    #: Pull requests to watch besides this item's own: one it waits on in another repo, say.
+    watch_prs: tuple[str, ...] = ()
 
     @property
     def repos(self) -> tuple[str, ...]:
@@ -105,6 +107,8 @@ class Plan:
     #: Documents the PM itself maintains -- coordination work, as opposed to the items' work.
     owns: tuple[str, ...] = ()
     pins: Mapping[str, Pin] = field(default_factory=dict)
+    #: Pull requests the PM watches for the whole plan, until each merges or closes.
+    watch_prs: tuple[str, ...] = ()
 
     def dependents(self, item_id: str) -> list[str]:
         return [i.id for i in self.items.values() if item_id in i.depends_on]
@@ -146,6 +150,15 @@ def _strs(v: Any, where: str, key: str) -> tuple[str, ...]:
     raise PlanError(f"{where}: {key} must be a string or a list of strings.")
 
 
+def _prs(v: Any, where: str) -> tuple[str, ...]:
+    """Extra pull requests to watch for changes, as owner/repo#N or URLs."""
+    prs = _strs(v, where, "watch_prs")
+    for spec in prs:
+        if not (oracles.PR_URL.match(spec.strip()) or oracles.PR_SHORT.match(spec.strip())):
+            raise PlanError(f"{where}: watch_prs entry {spec!r} is not owner/repo#N or a PR URL.")
+    return prs
+
+
 def _engines(v: Any, where: str) -> str | tuple[str, ...]:
     if isinstance(v, list) and (not v or any(not isinstance(x, str) or not x.strip() for x in v)):
         raise PlanError(f"{where}: engine needs distinct, nonempty names.")
@@ -184,7 +197,7 @@ def parse(text: str, path: Path, name: str | None = None) -> Plan:
     items: dict[str, Item] = {}
     allowed = {"title", "kind", "repo", "topic", "depends_on", "oracle", "brief", "question",
                "due", "estimate", "state", "ref", "base", "engine", "rests_on", "touches",
-               "waiting_on", "nag_after", "ask_when", "tier", "model"}
+               "waiting_on", "nag_after", "ask_when", "tier", "model", "watch_prs"}
     for iid, d in raw_items.items():
         where = f"item {iid!r}"
         if not ID_RE.match(iid):
@@ -243,6 +256,7 @@ def parse(text: str, path: Path, name: str | None = None) -> Plan:
             waiting_on=str(d.get("waiting_on", "")).strip(),
             nag_after_days=_days(d.get("nag_after"), where),
             ask_when=str(d.get("ask_when", "")).strip(),
+            watch_prs=_prs(d.get("watch_prs"), where),
         )
 
     mw = meta.get("max_workers")
@@ -276,7 +290,7 @@ def parse(text: str, path: Path, name: str | None = None) -> Plan:
                 due=plan_due, max_workers=mw, autolaunch=bool(meta.get("autolaunch", False)),
                 rules=_path(rules, base) if rules else str(base / "rules.md"),
                 owns=tuple(_path(o, base) for o in _strs(meta.get("owns"), f"{path} [plan]", "owns")),
-                pins=pins)
+                pins=pins, watch_prs=_prs(meta.get("watch_prs"), f"{path} [plan]"))
     validate(plan)
     return plan
 

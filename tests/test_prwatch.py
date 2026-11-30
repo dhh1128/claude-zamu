@@ -1,0 +1,312 @@
+"""PR watching: a review, CI turn or merge on a watched PR reaches the PM without anyone looking.
+
+Incident, 2026-11-28: a conditional approval on keri-oxidized#360 sat for three days because
+zamu watched the worker's pane and the oracle, never the PR. Every GitHub call here goes
+through the oracle runner seam, so no test touches the network or posts anything.
+"""
+
+from __future__ import annotations
+
+import datetime as dt
+import json
+
+import pytest
+
+from zamu import config, engine, prwatch, render, store
+from zamu.coord import Coord
+from zamu.plan import PlanError, parse
+
+T0 = dt.datetime(2026, 11, 28, 12, 0, tzinfo=dt.timezone.utc)
+URL = "https://github.com/org/lib/pull/360"
+
+
+def node(**kw):
+    n = {"state": "OPEN", "isDraft": False, "mergeable": "MERGEABLE",
+         "updatedAt": "2026-11-28T10:00:00Z",
+         "commits": {"nodes": [{"commit": {"oid": "a" * 40, "author": {"user": {"login": "me"}},
+                                           "statusCheckRollup": {"state": "SUCCESS"}}}]},
+         "reviews": {"nodes": []}, "comments": {"nodes": []}}
+    n.update(kw)
+    return n
+
+
+def review(rid, who, state, at, inline=0, typename="User"):
+    return {"id": rid, "state": state, "submittedAt": at,
+            "author": {"login": who, "__typename": typename}, "comments": {"totalCount": inline}}
+
+
+def comment(cid, who, at, typename="User"):
+    return {"id": cid, "createdAt": at, "author": {"login": who, "__typename": typename}}
+
+
+def snap(**kw):
+    return prwatch.snapshot(node(**kw))
+
+
+# --- the diff -------------------------------------------------------------------------------
+
+def test_first_sight_reports_only_reviews_newer_than_the_last_report():
+    since = dt.datetime(2026, 11, 27, tzinfo=dt.timezone.utc)
+    new = snap(reviews={"nodes": [review("r1", "ak", "COMMENTED", "2026-11-26T00:00:00Z"),
+                                  review("r2", "ak", "APPROVED", "2026-11-28T09:00:00Z", 3)]})
+    out, rec = prwatch.changes(None, new, "me", since, T0, 7)
+    assert out == [("ak approved with 3 inline comments", True)]
+    assert rec["seen"] == ["r1", "r2"]
+    again, _ = prwatch.changes(rec, new, "me", since, T0, 7)
+    assert again == []
+
+
+def test_own_account_and_bots_are_not_news():
+    new = snap(reviews={"nodes": [review("r1", "copilot-pull-request-reviewer", "COMMENTED",
+                                         "2026-11-28T09:00:00Z", typename="Bot")]},
+               comments={"nodes": [comment("c1", "me", "2026-11-28T09:00:00Z"),
+                                   comment("c2", "ci-app[bot]", "2026-11-28T09:00:00Z"),
+                                   comment("c3", "bob", "2026-11-28T09:30:00Z")]})
+    out, _ = prwatch.changes({"state": "OPEN", "seen": []}, new, "me", None, T0, 7)
+    assert out == [("bob commented", True)]
+
+
+def test_ci_conflict_merge_draft_and_foreign_push():
+    base = prwatch.changes(None, snap(), "me", None, T0, 7)[1]
+    red = snap(commits={"nodes": [{"commit": {"oid": "b" * 40, "author": {"user": {"login": "me"}},
+                                              "statusCheckRollup": {"state": "FAILURE"}}}]})
+    out, rec = prwatch.changes(base, red, "me", None, T0, 7)
+    assert out == [("CI failing on bbbbbbbb", True)]
+    pending = snap(commits={"nodes": [{"commit": {"oid": "b" * 40, "author": {"user": {"login": "me"}},
+                                                  "statusCheckRollup": {"state": "PENDING"}}}]})
+    out, rec = prwatch.changes(rec, pending, "me", None, T0, 7)
+    assert out == [] and rec["ci"] == "FAILURE"
+    out, rec = prwatch.changes(rec, snap(commits={"nodes": [{"commit": {
+        "oid": "c" * 40, "author": {"user": {"login": "sam"}},
+        "statusCheckRollup": {"state": "SUCCESS"}}}]}), "me", None, T0, 7)
+    assert ("head moved to cccccccc by sam", True) in out
+    out, rec = prwatch.changes(rec, snap(mergeable="CONFLICTING", isDraft=True), "me", None, T0, 7)
+    assert ("conflicts with its base", True) in out and ("turned back to draft", False) in out
+    out, _ = prwatch.changes(rec, snap(state="MERGED"), "me", None, T0, 7)
+    assert ("merged", False) in out
+
+
+def test_stale_is_said_once_per_quiet_spell():
+    quiet = snap(updatedAt="2026-11-18T00:00:00Z")
+    out, rec = prwatch.changes({"state": "OPEN", "updated": quiet["updated"]}, quiet, "me",
+                               None, T0, 7)
+    assert out == [("no activity for 10d", False)]
+    assert prwatch.changes(rec, quiet, "me", None, T0, 7)[0] == []
+
+
+# --- the query ------------------------------------------------------------------------------
+
+def test_fetch_reads_each_pr_and_names_what_it_could_not_read():
+    calls = []
+
+    def run(argv, cwd, timeout):
+        calls.append(argv)
+        return 1, json.dumps({"data": {"viewer": {"login": "me"},
+                                       "repository": {"p360": node(), "p9": None}},
+                              "errors": [{"message": "Could not resolve to a PullRequest"}]})
+    viewer, got = prwatch.fetch("org/lib", [360, 9], run)
+    assert viewer == "me" and got[360]["state"] == "OPEN"
+    assert "Could not resolve" in got[9]
+    assert len(calls) == 1 and calls[0][:3] == ["gh", "api", "graphql"]
+    assert "owner=org" in calls[0] and "name=lib" in calls[0]
+
+    _, got = prwatch.fetch("org/gone", [1], lambda a, c, t: (1, '{"data":{"repository":null}}'))
+    assert got[1].startswith("repository unreadable")
+    _, got = prwatch.fetch("org/x", [1], lambda a, c, t: (4, "auth required"))
+    assert "exited 4" in got[1]
+
+
+# --- the plan -------------------------------------------------------------------------------
+
+def test_plan_and_items_may_declare_extra_prs(tmp_path):
+    p = tmp_path / "plan.toml"
+    plan = parse('[plan]\nwatch_prs = ["org/up#5"]\n[items.a]\ntitle="A"\nkind="build"\n'
+                 'repo="/r"\noracle="manual"\nwatch_prs = ["https://github.com/o/r/pull/7"]\n', p)
+    assert plan.watch_prs == ("org/up#5",) and plan.items["a"].watch_prs == ("https://github.com/o/r/pull/7",)
+    with pytest.raises(PlanError):
+        parse('[plan]\nwatch_prs = ["not a pr"]\n[items.a]\ntitle="A"\nkind="build"\n'
+              'repo="/r"\noracle="manual"\n', p)
+
+
+# --- the engine -----------------------------------------------------------------------------
+
+class FakeCoord(Coord):
+    def __init__(self, live=True):
+        self.msgs = []
+        self.live = live
+
+    def live_sessions(self, repo):
+        return {"sid-1"} if self.live else set()
+
+    def board(self, repo):
+        return [{"session_id": "sid-1", "pane": "%5", "engine": "claude"}] if self.live else []
+
+    def ask_add(self, repo, tag, kind, text, depends_on=()):
+        return True, f"filed {tag}"
+
+    def open_asks(self, repo):
+        return set()
+
+    def msg(self, repo, target, text, worker=False):
+        self.msgs.append((target, text, worker))
+        return True, "filed for worker" if worker else ""
+
+
+class GH:
+    """Answers the GraphQL query with whatever node the test sets; counts calls."""
+
+    def __init__(self, n):
+        self.node = n
+        self.calls = 0
+        self.fail = False
+
+    def __call__(self, argv, cwd, timeout):
+        if argv[:3] == ["gh", "api", "graphql"]:
+            self.calls += 1
+            if self.fail:
+                return 1, "error connecting to api.github.com"
+            return 0, json.dumps({"data": {"viewer": {"login": "me"},
+                                           "repository": {"p360": self.node}}})
+        return 0, "OPEN"
+
+
+@pytest.fixture
+def plan_dir(tmp_path):
+    d = config.plans_dir() / "p"
+    d.mkdir(parents=True)
+    (d / "plan.toml").write_text('[items.a]\ntitle="A"\nkind="build"\nrepo="/r"\noracle="manual"\n')
+    return d
+
+
+def load(d):
+    from zamu.plan import load as ld
+    return ld(d / "plan.toml", name="p")
+
+
+def world(gh, coord, now):
+    return engine.World(coord=coord, oracle_run=gh, now=lambda: now,
+                        pane_exists=lambda p: True, pane_has_session=lambda p, s: True)
+
+
+def reviewing(d, coord, gh):
+    plan = load(d)
+    with store.transaction(d) as doc:
+        doc["items"]["a"] = {"state": "running", "session": "sid-1", "pane": "%5",
+                             "engine": "claude", "worker": "live",
+                             "launched": "2026-11-26T00:00:00Z"}
+    engine.report(plan, d, world(gh, coord, dt.datetime(2026, 11, 27, tzinfo=dt.timezone.utc)),
+                  "a", "review", f"PR open: {URL}")
+    return plan
+
+
+def test_a_review_after_the_worker_went_idle_reaches_the_board_and_the_worker(plan_dir):
+    coord = FakeCoord()
+    gh = GH(node(reviews={"nodes": [review("r2", "akorzan", "APPROVED", "2026-11-28T09:00:00Z", 2)]}))
+    plan = reviewing(plan_dir, coord, gh)
+    assert store.read(plan_dir)["items"]["a"]["prs"] == ["org/lib#360"]
+
+    got = engine.pulse(plan, plan_dir, config.load(), world(gh, coord, T0))
+    assert "a: PR org/lib#360 akorzan approved with 2 inline comments" in got["changes"]
+    told = [m for m in coord.msgs if m[2]]
+    assert len(told) == 1 and "org/lib#360" in told[0][1] and "akorzan approved" in told[0][1]
+    attention = render.summary(plan, store.read(plan_dir), config.load(), T0)["attention"]
+    assert any("PR org/lib#360 akorzan approved" in a and "worker told" in a for a in attention)
+
+    # Within the cadence: no second query at all.
+    engine.pulse(plan, plan_dir, config.load(), world(gh, coord, T0 + dt.timedelta(minutes=5)))
+    assert gh.calls == 1
+    # After it: queried again, nothing new, nothing said.
+    later = T0 + dt.timedelta(hours=1)
+    got = engine.pulse(plan, plan_dir, config.load(), world(gh, coord, later))
+    assert gh.calls == 2 and not [c for c in got["changes"] if "PR" in c]
+    assert len([m for m in coord.msgs if m[2]]) == 1
+
+    # The worker reports: the news has been taken up and leaves the board.
+    engine.report(plan, plan_dir, world(gh, coord, later), "a", "running", "addressing review")
+    attention = render.summary(plan, store.read(plan_dir), config.load(), later)["attention"]
+    assert not any("org/lib#360" in a for a in attention)
+
+
+def test_a_dead_worker_is_not_told_and_the_board_says_to_tell_it(plan_dir):
+    coord = FakeCoord(live=False)
+    gh = GH(node(reviews={"nodes": [review("r2", "akorzan", "CHANGES_REQUESTED", "2026-11-28T09:00:00Z")]}))
+    plan = reviewing(plan_dir, coord, gh)
+    engine.pulse(plan, plan_dir, config.load(), world(gh, coord, T0))
+    assert not [m for m in coord.msgs if m[2]]
+    attention = render.summary(plan, store.read(plan_dir), config.load(), T0)["attention"]
+    assert any("akorzan requested changes" in a and "tell its worker" in a for a in attention)
+
+
+def test_an_unreadable_pr_is_reported_once(plan_dir):
+    coord = FakeCoord()
+    gh = GH(node())
+    plan = reviewing(plan_dir, coord, gh)
+    gh.fail = True
+    said = []
+    for h in range(4):
+        got = engine.pulse(plan, plan_dir, config.load(),
+                           world(gh, coord, T0 + dt.timedelta(hours=h)))
+        said += [c for c in got["changes"] if "unreadable" in c]
+    assert len(said) == 1 and gh.calls == 4
+    attention = render.summary(plan, store.read(plan_dir), config.load(), T0)["attention"]
+    assert any("org/lib#360 unreadable" in a for a in attention)
+    gh.fail = False
+    engine.pulse(plan, plan_dir, config.load(), world(gh, coord, T0 + dt.timedelta(hours=5)))
+    attention = render.summary(plan, store.read(plan_dir), config.load(), T0)["attention"]
+    assert not any("unreadable" in a for a in attention)
+
+
+def test_plan_level_prs_are_watched_until_they_close_and_ack_clears_them(plan_dir):
+    (plan_dir / "plan.toml").write_text(
+        '[plan]\nwatch_prs = ["org/lib#360"]\n'
+        '[items.a]\ntitle="A"\nkind="build"\nrepo="/r"\noracle="manual"\n')
+    plan = load(plan_dir)
+    coord = FakeCoord()
+    gh = GH(node())
+    engine.pulse(plan, plan_dir, config.load(), world(gh, coord, T0))
+    gh.node = node(comments={"nodes": [comment("c1", "sam", "2026-11-28T13:00:00Z")]})
+    later = T0 + dt.timedelta(hours=1)
+    got = engine.pulse(plan, plan_dir, config.load(), world(gh, coord, later))
+    assert "plan: PR org/lib#360 sam commented" in got["changes"]
+    attention = render.summary(plan, store.read(plan_dir), config.load(), later)["attention"]
+    assert any(a.startswith("PR org/lib#360 sam commented") for a in attention)
+    engine.pr_ack(plan, plan_dir, world(gh, coord, later), "org/lib#360")
+    attention = render.summary(plan, store.read(plan_dir), config.load(), later)["attention"]
+    assert not any("org/lib#360" in a for a in attention)
+
+    gh.node = node(state="MERGED")
+    got = engine.pulse(plan, plan_dir, config.load(), world(gh, coord, later + dt.timedelta(hours=1)))
+    assert "plan: PR org/lib#360 merged" in got["changes"]
+    engine.pulse(plan, plan_dir, config.load(), world(gh, coord, later + dt.timedelta(hours=2)))
+    assert gh.calls == 3
+
+
+def test_cadence_is_configurable_and_oracle_free_pulses_never_query(plan_dir, tmp_path):
+    (tmp_path / "config.toml").write_text("pr_watch_minutes = 120\n")
+    coord = FakeCoord()
+    gh = GH(node())
+    plan = reviewing(plan_dir, coord, gh)
+    cfg = config.load()
+    engine.pulse(plan, plan_dir, cfg, world(gh, coord, T0), oracles_due=False)
+    assert gh.calls == 0
+    engine.pulse(plan, plan_dir, cfg, world(gh, coord, T0))
+    engine.pulse(plan, plan_dir, cfg, world(gh, coord, T0 + dt.timedelta(minutes=90)))
+    assert gh.calls == 1
+    engine.pulse(plan, plan_dir, cfg, world(gh, coord, T0 + dt.timedelta(minutes=121)))
+    assert gh.calls == 2
+
+
+def test_prs_command_lists_checks_and_acks(plan_dir, monkeypatch, capsys):
+    from zamu import cli
+    coord = FakeCoord(live=False)
+    gh = GH(node(comments={"nodes": [comment("c1", "sam", "2026-11-28T09:00:00Z")]}))
+    reviewing(plan_dir, coord, gh)
+    monkeypatch.setattr(cli, "world", lambda: world(gh, coord, T0))
+    assert cli.main(["prs", "--plan", "p"]) == 0
+    assert "org/lib#360  (a)  not read yet" in capsys.readouterr().out
+    assert cli.main(["prs", "--plan", "p", "--check"]) == 0
+    out = capsys.readouterr().out
+    assert "a: PR org/lib#360 sam commented" in out and "open: sam commented" in out
+    assert cli.main(["prs", "--plan", "p", "--ack", "a"]) == 0
+    assert cli.main(["prs", "--plan", "p"]) == 0
+    assert "open:" not in capsys.readouterr().out

@@ -23,6 +23,9 @@ for their own machine; nothing here defaults to it.
     idle_minutes = 30        # a leftover process whose CPU has not moved this long is "idle"
     pane_quiet_minutes = 30  # a running worker's pane unchanged this long may be at a prompt
     park_after_minutes = 30  # idle blocked worker gives back its window and slot
+    pr_watch_minutes = 30    # how often watched PRs are read for reviews, CI and merges
+    pr_stale_days = 7        # an open watched PR quiet this long is said to be stale, once
+    pr_tell_workers = true   # tell a live worker when its PR needs it to act
 
 `ZAMU_MAX_WORKERS` overrides `max_workers`. A plan's own `max_workers` can only lower the
 cap, never raise it: the machine's limit exists because of memory, and a plan file written on
@@ -88,6 +91,12 @@ class Config:
     idle_minutes: float = 30.0       # CPU still this long marks a leftover process as idle
     pane_quiet_minutes: float = 30.0 # a running worker's pane unchanged this long: at a prompt?
     park_after_minutes: float = 30.0 # idle and blocked worker gives back its window and slot
+    #: How often watched pull requests are read for reviews, CI, merges and conflicts.
+    pr_watch_minutes: float = 30.0
+    #: An open watched PR with no activity this long is said to be stale, once per quiet spell.
+    pr_stale_days: float = 7.0
+    #: Tell a live worker directly when its PR gets something it should act on.
+    pr_tell_workers: bool = True
     #: A command asked before each launch: exit 0 admit, 75 not now, anything else could not
     #: look (the count cap alone then applies). Empty: the count cap alone.
     admission: tuple[str, ...] = ()
@@ -208,7 +217,8 @@ def load() -> Config:
                 raise ConfigError(f"[models.{engine}].{tier}: reasoning_effort applies only to codex.")
             parsed_models[engine][tier] = ModelSpec(model.strip(), effort.strip())
     kw["models"] = parsed_models
-    for key in ("budget_refresh_minutes", "budget_ask_minutes", "park_after_minutes"):
+    for key in ("budget_refresh_minutes", "budget_ask_minutes", "park_after_minutes",
+                "pr_watch_minutes"):
         if not isinstance(kw.get(key, 10), (int, float)) or kw.get(key, 10) <= 0:
             raise ConfigError(f"{key} must be positive.")
     for key, minimum in (("priority", None), ("reserve", 0)):

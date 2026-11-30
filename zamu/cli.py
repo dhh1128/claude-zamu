@@ -507,6 +507,23 @@ def cmd_show(args) -> int:
     return 0
 
 
+def cmd_prs(args) -> int:
+    from . import graph, prwatch
+    plan, d = _load(args)
+    if args.ack:
+        print(engine.pr_ack(plan, d, world(), args.ack))
+        return 0
+    if args.check:
+        with store.transaction(d) as doc:
+            doc.get("pr_watch", {}).pop("last_pass", None)
+        for line in engine.pulse(plan, d, config.load(), world())["changes"]:
+            print(line)
+    doc = store.read(d)
+    lines = prwatch.listing(plan, doc, graph.states(plan, doc))
+    print("\n".join(lines) if lines else "no pull requests watched.")
+    return 0
+
+
 def cmd_reap(args) -> int:
     plan, d = _load(args)
     lines = engine.reap(plan, d, config.load(), world(), args.go)
@@ -683,6 +700,12 @@ def build_parser() -> argparse.ArgumentParser:
         ps.add_argument("--tmux-session", help="tmux session for the new PM window")
         ps.add_argument("--go", action="store_true", help="execute the printed command")
         ps.set_defaults(func=cmd_pm)
+    s = sub.add_parser("prs", help="watched pull requests: what was last seen, and open changes")
+    plan_arg(s)
+    s.add_argument("--check", action="store_true", help="read every watched PR now (runs a pulse)")
+    s.add_argument("--ack", metavar="PR|ITEM|all",
+                   help="take a handled PR change off the board")
+    s.set_defaults(func=cmd_prs)
     s = sub.add_parser("show", help="one item in full, with its recent events")
     plan_arg(s)
     s.add_argument("item")

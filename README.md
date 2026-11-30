@@ -84,6 +84,18 @@ kind = "decision"
 ask_when = "upstream-merges waits > 21d"   # or a date
 ```
 
+zamu also watches pull requests for change: every PR URL a worker puts in a report, every `pr:` oracle, and any listed in `watch_prs`, on an item (a PR it waits on in another repo) or under `[plan]` (watched until it merges or closes):
+
+```toml
+[plan]
+watch_prs = ["org/upstream#5"]
+
+[items.app-bump]
+watch_prs = ["https://github.com/org/lib/pull/88"]
+```
+
+A review or comment from anyone but zamu's own gh account and bots, CI turning red (or green again), the head moving to someone else's commit, a merge, a close, a draft toggle, a conflict with the base, and a week without activity are each reported once: to the PM through the watcher, on the board until the item's worker reports again (or `zamu prs --ack`), and, when the worker is live and should act, to the worker through `zamu tell`. The watcher reads them every `pr_watch_minutes` with one GraphQL query per repo. A PR that cannot be read twice running is reported once as unreadable.
+
 Oracles are `pr:owner/repo#N` (merged), `cmd:<shell>` (exits 0), `file:<path>` (exists), or `manual` (closed with `zamu mark`). A list means all must hold. Cycles, dangling dependencies and malformed oracles are refused when the plan loads.
 
 ## Commands
@@ -120,6 +132,7 @@ zamu reap [--go]            list leftover processes; kill those no live worker o
 zamu watch [--plan] [--exit-on-news]   pulse, autolaunch, wake PMs only with news
 zamu service install|status|uninstall  run the watcher as a systemd user service
 zamu budget codex|openrouter|claude    standalone account budget probes
+zamu prs [--check] [--ack <pr|item|all>]   watched PRs, a read now, or a handled change off the board
 zamu show <id>              one item in full
 zamu check | plans | addendum
 ```
@@ -148,6 +161,9 @@ launch_grace_minutes = 3
 tmux_session = ""          # default: the session zamu is run from
 claude = ["claude"]        # the command that starts a worker, with any flags it needs
 escalate = "session-coord" # or "none"
+pr_watch_minutes = 30      # how often watched PRs are read
+pr_stale_days = 7          # an open watched PR this quiet is said to be stale, once
+pr_tell_workers = true     # tell a live worker when its PR needs it to act
 
 [priority]
 roadmap = 5              # higher goes first; unlisted plans default to 0

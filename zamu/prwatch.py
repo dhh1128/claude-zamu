@@ -1,0 +1,345 @@
+"""Watch the pull requests a plan's items rest on, and say when one changes.
+
+zamu watched panes, reports and oracles, and never the PR itself. On 2026-11-28 a reviewer
+posted a conditional approval on a PR whose worker had reported `review` and gone idle; nothing
+told the worker or the PM, and it sat for three days. This module closes that gap.
+
+Which PRs: every PR URL a worker has put in a report line or its evidence, every `pr:` oracle,
+and any `watch_prs` the plan or an item declares -- for as long as the item that owns them is
+unfinished. A plan-level PR is watched until it merges or closes.
+
+What counts as a change, relative to the last snapshot stored in `state.json`:
+- a review or a conversation comment by anyone except the gh account zamu runs as (which is the
+  account workers push and reply with) and except bots (Copilot's boilerplate, CI apps);
+- CI on the head turning to failure, or back to success after a failure;
+- the head moving to a commit authored by someone else;
+- merged, closed unmerged, draft toggled, mergeable turning to conflicting;
+- no activity for `pr_stale_days`, once per quiet spell.
+
+Cost: one GraphQL call per repo per pass, at most every `pr_watch_minutes`. The pass hangs off
+`pulse`, so the existing watcher schedules it and there is no second loop.
+
+A PR that cannot be read is reported once, after two consecutive failed passes, so a single
+network blip is not news, and then not again until it has been read successfully.
+"""
+
+from __future__ import annotations
+
+import datetime as dt
+import json
+import re
+import subprocess
+from typing import Any, Iterable
+
+from . import oracles
+
+PR_IN_TEXT = re.compile(r"https://github\.com/([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)/pull/(\d+)")
+FAIL_THRESHOLD = 2
+BOT_LOGINS = {"copilot-pull-request-reviewer", "copilot", "github-actions"}
+
+FIELDS = """state isDraft mergeable updatedAt
+ commits(last:1){nodes{commit{oid author{user{login}} statusCheckRollup{state}}}}
+ reviews(last:25){nodes{id state submittedAt author{login __typename} comments{totalCount}}}
+ comments(last:25){nodes{id createdAt author{login __typename}}}"""
+
+
+def ref(spec: str) -> str | None:
+    """`owner/repo#N` for a PR URL or short form, else None."""
+    s = spec.strip()
+    m = oracles.PR_URL.match(s) or oracles.PR_SHORT.match(s)
+    return f"{m.group(1)}#{m.group(2)}" if m else None
+
+
+def refs_in(text: str) -> list[str]:
+    return [f"{m.group(1)}#{m.group(2)}" for m in PR_IN_TEXT.finditer(text or "")]
+
+
+def split(r: str) -> tuple[str, int]:
+    repo, _, num = r.rpartition("#")
+    return repo, int(num)
+
+
+def watched(plan, doc: dict[str, Any], sts: dict[str, str]) -> dict[str, list[str]]:
+    """ref -> owning item ids; an empty list means the plan itself watches it."""
+    out: dict[str, list[str]] = {}
+    for iid, it in plan.items.items():
+        if sts.get(iid) in ("done", "abandoned") or it.pinned:
+            continue
+        rec = doc.get("items", {}).get(iid, {})
+        refs = [ref(s.partition(":")[2]) for s in it.oracle if s.strip().startswith("pr:")]
+        refs += list(rec.get("prs", [])) + [ref(s) for s in it.watch_prs]
+        for r in refs:
+            if r and iid not in out.setdefault(r, []):
+                out[r].append(iid)
+    prs = doc.get("prs", {})
+    for spec in plan.watch_prs:
+        r = ref(spec)
+        if r and r not in out and prs.get(r, {}).get("state") not in ("MERGED", "CLOSED"):
+            out[r] = []
+    return out
+
+
+def query(numbers: Iterable[int]) -> str:
+    parts = " ".join(f"p{n}: pullRequest(number:{n}){{{FIELDS}}}" for n in sorted(set(numbers)))
+    return ("query($owner:String!,$name:String!){viewer{login} "
+            f"repository(owner:$owner,name:$name){{{parts}}}}}")
+
+
+def fetch(repo: str, numbers: list[int], run: oracles.Runner,
+          cwd: str = "") -> tuple[str, dict[int, dict | str]]:
+    """(viewer login, number -> raw PR node or a reason it could not be read)."""
+    owner, _, name = repo.partition("/")
+    argv = ["gh", "api", "graphql", "-f", f"query={query(numbers)}",
+            "-f", f"owner={owner}", "-f", f"name={name}"]
+    try:
+        rc, out = run(argv, cwd, oracles.CMD_TIMEOUT)
+    except (OSError, subprocess.TimeoutExpired) as e:
+        return "", {n: f"could not run gh: {e.__class__.__name__}" for n in numbers}
+    try:
+        body = json.loads(out or "")
+    except ValueError:
+        return "", {n: f"gh exited {rc} with no readable answer" for n in numbers}
+    data = body.get("data") or {}
+    errs = "; ".join(e.get("message", "") for e in body.get("errors") or [])[:160]
+    repo_node = data.get("repository")
+    if repo_node is None:
+        why = errs or f"gh exited {rc}"
+        return "", {n: f"repository unreadable: {why}" for n in numbers}
+    viewer = (data.get("viewer") or {}).get("login", "")
+    return viewer, {n: repo_node.get(f"p{n}") or f"PR unreadable: {errs or 'not found'}"
+                    for n in numbers}
+
+
+def _is_bot(author: dict | None) -> bool:
+    if not author:
+        return True  # a deleted account ("ghost") has no login; nothing to act on from it
+    login = (author.get("login") or "").lower()
+    return (author.get("__typename") == "Bot" or login.endswith("[bot]")
+            or login in BOT_LOGINS)
+
+
+def snapshot(node: dict) -> dict[str, Any]:
+    commit = ((node.get("commits") or {}).get("nodes") or [{}])[-1].get("commit") or {}
+    events = []
+    for rv in (node.get("reviews") or {}).get("nodes") or []:
+        if rv.get("state") in ("PENDING", "DISMISSED"):
+            continue
+        n = (rv.get("comments") or {}).get("totalCount", 0)
+        verb = {"APPROVED": "approved", "CHANGES_REQUESTED": "requested changes"}.get(
+            rv.get("state"), "reviewed")
+        events.append({"id": rv["id"], "at": rv.get("submittedAt") or "", "author": rv.get("author"),
+                       "what": verb + (f" with {n} inline comment{'s' if n != 1 else ''}" if n else "")})
+    for c in (node.get("comments") or {}).get("nodes") or []:
+        events.append({"id": c["id"], "at": c.get("createdAt") or "", "author": c.get("author"),
+                       "what": "commented"})
+    return {
+        "state": node.get("state", ""),
+        "draft": bool(node.get("isDraft")),
+        "mergeable": node.get("mergeable", ""),
+        "updated": node.get("updatedAt", ""),
+        "head": commit.get("oid", ""),
+        "head_author": ((commit.get("author") or {}).get("user") or {}).get("login", ""),
+        "ci": ((commit.get("statusCheckRollup") or {}).get("state") or ""),
+        "events": events,
+    }
+
+
+def _parse(s: str) -> dt.datetime | None:
+    try:
+        return dt.datetime.fromisoformat(s.replace("Z", "+00:00"))
+    except (ValueError, AttributeError):
+        return None
+
+
+def changes(old: dict[str, Any] | None, new: dict[str, Any], viewer: str,
+            since: dt.datetime | None, now: dt.datetime,
+            stale_days: float) -> tuple[list[tuple[str, bool]], dict[str, Any]]:
+    """([(phrase, worker should act)], the record to store). `old` None means first sight.
+
+    On first sight the record becomes the baseline, and only what is already actionable is
+    said: reviews and comments newer than `since` (the owning item's last report), failing CI,
+    a conflict, or a PR already merged or closed.
+    """
+    first = old is None
+    old = old or {}
+    out: list[tuple[str, bool]] = []
+    seen = set(old.get("seen", []))
+    fresh = []
+    for e in new["events"]:
+        if e["id"] in seen:
+            continue
+        seen.add(e["id"])
+        if _is_bot(e["author"]) or (viewer and e["author"].get("login") == viewer):
+            continue
+        at = _parse(e["at"])
+        if first and (since is None or at is None or at <= since):
+            continue
+        fresh.append(e)
+    for e in sorted(fresh, key=lambda e: e["at"]):
+        out.append((f"{e['author']['login']} {e['what']}", True))
+
+    state = new["state"]
+    if state != old.get("state") and (not first or state != "OPEN"):
+        if state == "MERGED":
+            out.append(("merged", False))
+        elif state == "CLOSED":
+            out.append(("closed without merging", True))
+        elif state == "OPEN" and old.get("state"):
+            out.append(("reopened", True))
+    if not first and "draft" in old and new["draft"] != old["draft"]:
+        out.append(("turned back to draft" if new["draft"] else "marked ready for review", False))
+    if state == "OPEN":
+        if new["mergeable"] == "CONFLICTING" and old.get("mergeable") != "CONFLICTING":
+            out.append(("conflicts with its base", True))
+        if (not first and new["head"] and old.get("head") and new["head"] != old["head"]
+                and new["head_author"] and new["head_author"] != viewer):
+            out.append((f"head moved to {new['head'][:8]} by {new['head_author']}", True))
+        ci_old = old.get("ci", "")
+        if new["ci"] in ("FAILURE", "ERROR") and (ci_old != new["ci"] or new["head"] != old.get("head")):
+            out.append((f"CI failing on {new['head'][:8]}", True))
+        elif new["ci"] == "SUCCESS" and ci_old in ("FAILURE", "ERROR") and not first:
+            out.append(("CI green again", False))
+
+    rec = {k: new[k] for k in ("state", "draft", "updated", "head", "head_author")}
+    # UNKNOWN and PENDING are not observations; keep the last real one so a flicker is not news.
+    rec["mergeable"] = new["mergeable"] if new["mergeable"] != "UNKNOWN" else old.get("mergeable", "")
+    rec["ci"] = (new["ci"] if new["ci"] not in ("PENDING", "EXPECTED", "")
+                 else (old.get("ci", "") if new["head"] == old.get("head") else ""))
+    # The query returns the newest 25 of each kind, so an id that left the window never returns;
+    # keeping exactly the current window's ids is both complete and bounded.
+    rec["seen"] = sorted(e["id"] for e in new["events"])
+    rec["stale_said"] = old.get("stale_said", "") if new["updated"] == old.get("updated") else ""
+    upd = _parse(new["updated"])
+    if (state == "OPEN" and upd and stale_days > 0 and not rec["stale_said"]
+            and now - upd >= dt.timedelta(days=stale_days)):
+        days = int((now - upd).total_seconds() // 86400)
+        out.append((f"no activity for {days}d", False))
+        rec["stale_said"] = new["updated"]
+    return out, rec
+
+
+# --- the pass, as pulse runs it -------------------------------------------------------------
+
+def due(doc: dict[str, Any], minutes: float, now: dt.datetime) -> bool:
+    last = _parse(doc.get("pr_watch", {}).get("last_pass", ""))
+    return last is None or now - last >= dt.timedelta(minutes=minutes)
+
+
+def read_all(plan, doc: dict[str, Any], sts: dict[str, str], run: oracles.Runner,
+             cwd: str) -> dict[str, Any]:
+    """Outside the plan lock: one query per repo. Returns what `apply` needs."""
+    owners = watched(plan, doc, sts)
+    by_repo: dict[str, list[int]] = {}
+    for r in owners:
+        repo, num = split(r)
+        by_repo.setdefault(repo, []).append(num)
+    results: dict[str, tuple[str, dict | str]] = {}
+    for repo, nums in sorted(by_repo.items()):
+        viewer, got = fetch(repo, nums, run, cwd)
+        for n, v in got.items():
+            results[f"{repo}#{n}"] = (viewer, v)
+    return {"owners": owners, "results": results}
+
+
+def _since(doc: dict[str, Any], items: list[str]) -> dt.datetime | None:
+    times = [_parse(doc.get("items", {}).get(i, {}).get("last_report", "")) for i in items]
+    times = [t for t in times if t]
+    return max(times) if times else None
+
+
+def apply(doc: dict[str, Any], reads: dict[str, Any], now: dt.datetime, stale_days: float,
+          iso: str) -> tuple[list[str], list[tuple[str, str, list[str]]]]:
+    """Inside the plan lock. Returns (change lines, [(ref, phrase, owning items)] the worker
+    should act on)."""
+    prs = doc.setdefault("prs", {})
+    out: list[str] = []
+    act: list[tuple[str, str, list[str]]] = []
+    for r, (viewer, got) in reads["results"].items():
+        items = reads["owners"].get(r, [])
+        who = ",".join(items) or "plan"
+        old = prs.get(r)
+        if isinstance(got, str):
+            rec = prs.setdefault(r, {})
+            rec["items"] = items
+            rec["fails"] = rec.get("fails", 0) + 1
+            rec["unreadable"] = got
+            if rec["fails"] >= FAIL_THRESHOLD and not rec.get("unreadable_said"):
+                rec["unreadable_said"] = iso
+                out.append(f"{who}: PR {r} unreadable: {got}")
+            continue
+        base = None if old is None or "state" not in old else old
+        phrases, rec = changes(base, snapshot(got), viewer, _since(doc, items), now, stale_days)
+        rec["items"] = items
+        rec["checked"] = iso
+        news = list((old or {}).get("news", []))
+        for phrase, should_act in phrases:
+            out.append(f"{who}: PR {r} {phrase}")
+            news.append({"at": iso, "line": phrase, "act": should_act})
+            if should_act and items:
+                act.append((r, phrase, items))
+        rec["news"] = news[-10:]
+        prs[r] = rec
+    doc.setdefault("pr_watch", {})["last_pass"] = iso
+    return out, act
+
+
+def _open_news(rec: dict[str, Any], doc: dict[str, Any]) -> list[dict]:
+    since = _since(doc, rec.get("items", []))
+    return [n for n in rec.get("news", []) if n.get("act") and not n.get("acked")
+            and not (since and (_parse(n["at"]) or since) < since)]
+
+
+def attention(plan, doc: dict[str, Any], sts: dict[str, str]) -> list[str]:
+    watching = watched(plan, doc, sts)
+    lines = []
+    for r, rec in sorted(doc.get("prs", {}).items()):
+        if r not in watching:
+            continue
+        items = rec.get("items", [])
+        head = f"{','.join(items)}: PR {r}" if items else f"PR {r}"
+        if rec.get("unreadable_said") and rec.get("unreadable"):
+            lines.append(f"{head} unreadable: {rec['unreadable'][:90]}")
+        news = _open_news(rec, doc)
+        if news:
+            what = "; ".join(n["line"] for n in news[-3:])
+            if not items:
+                tail = f"`zamu prs --ack {r}` once handled"
+            elif any(n.get("told") for n in news):
+                tail = "worker told"
+            else:
+                tail = "tell its worker"
+            lines.append(f"{head} {what}; {tail}")
+    return lines
+
+
+def ack(doc: dict[str, Any], target: str) -> int:
+    """Mark news handled for a PR ref, an item's PRs, or `all`. Returns how many."""
+    n = 0
+    want = ref(target) or target
+    for r, rec in doc.get("prs", {}).items():
+        if want in ("all", r) or want in rec.get("items", []):
+            for item in rec.get("news", []):
+                if item.get("act") and not item.get("acked"):
+                    item["acked"] = True
+                    n += 1
+    return n
+
+
+def listing(plan, doc: dict[str, Any], sts: dict[str, str]) -> list[str]:
+    """One line per watched PR: what zamu last saw, and any change not yet taken up."""
+    prs = doc.get("prs", {})
+    out = []
+    for r, items in sorted(watched(plan, doc, sts).items()):
+        rec = prs.get(r, {})
+        who = ",".join(items) or "plan"
+        if "state" not in rec:
+            seen = f"unreadable: {rec['unreadable'][:80]}" if rec.get("unreadable") else "not read yet"
+        else:
+            bits = [rec["state"].lower()] + (["draft"] if rec.get("draft") else [])
+            bits += [f"ci {rec['ci'].lower()}"] if rec.get("ci") else []
+            bits += ["conflicting"] if rec.get("mergeable") == "CONFLICTING" else []
+            seen = " ".join(bits) + f", checked {rec.get('checked', '?')}"
+        news = _open_news(rec, doc)
+        tail = ("; open: " + "; ".join(n["line"] for n in news[-3:])) if news else ""
+        out.append(f"{r}  ({who})  {seen}{tail}")
+    return out

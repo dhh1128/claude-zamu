@@ -11,7 +11,7 @@ from __future__ import annotations
 import datetime as dt
 from typing import Any
 
-from . import budgets, engine, graph
+from . import budgets, engine, graph, prwatch
 from .config import Config, ConfigError
 from .plan import Plan
 
@@ -46,6 +46,7 @@ def summary(plan: Plan, doc: dict[str, Any], cfg: Config, now: dt.datetime) -> d
         attention.append(f"PM gone; asked {pm['dead_ask']} to run `zamu pm restart {plan.name}`")
     if pm.get("ask_error"):
         attention.append(f"PM recovery escalation failed: {_short(pm['ask_error'], 70)}")
+    attention += [_short(a, 220) for a in prwatch.attention(plan, doc, sts)]
     for iid in plan.items:
         r = recs.get(iid, {})
         if sts[iid] in graph.ACTIVE and r.get("worker") == "dead":

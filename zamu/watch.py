@@ -159,7 +159,7 @@ def finish_tick(t: Tick, plan, plan_dir: Path, cfg: config.Config,
                 # A pre-upgrade watcher may have recorded the old full-line key.
                 if gained and DIGITS.sub("#", a) not in seen:
                     t.attention.append(a)
-            elif k not in seen and a not in t.changes:
+            elif k not in seen and not any(c and a.startswith(c) for c in t.changes):
                 t.attention.append(a)
         watch_state["notified"] = sorted(current)
         watch_state["merge_members"] = queues
