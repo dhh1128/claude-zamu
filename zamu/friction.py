@@ -9,7 +9,15 @@ from . import store
 
 KEYS = ("adopted", "revived", "admission_holds", "admission_hours", "budget_holds",
         "budget_hours", "admit_holds", "admit_hours", "nagged_waits", "pm_reports",
-        "verify_reopens")
+        "verify_reopens", "waited_items", "wait_hours", "wait_hours_per_item")
+WAIT_STATES = ("waiting", "stuck")
+
+
+def _ends_wait(ev: dict) -> bool:
+    """A worker's wait ends when it reports progress or its item settles, not when it parks."""
+    what = ev.get("what")
+    return (what == "report" and ev.get("state") in ("running", "review", "done") or
+            what == "mark" or what == "oracle" and ev.get("ok") is True)
 
 
 def _at(raw: str) -> dt.datetime | None:
@@ -42,10 +50,20 @@ def totals(plan_dirs: list, now: dt.datetime) -> dict:
             continue
         dead = set()
         holds = {}
+        waits: dict[str, dt.datetime] = {}
         for ev in events:
             at = _at(ev.get("t"))
             if at is None or at > now:
                 continue
+            item = ev.get("item", "")
+            if item and _ends_wait(ev) and item in waits:
+                _wait(buckets, item, waits.pop(item), at, previous, week, end, plan=str(d))
+            elif item and item not in waits:
+                if ev.get("what") == "report" and ev.get("state") in WAIT_STATES:
+                    waits[item] = at
+                elif ev.get("what") == "wait_round":
+                    # A quiet wait is only known at its first round, but began at `since`.
+                    waits[item] = min(_at(ev.get("since")) or at, at)
             bucket = "this_week" if week <= at < end else "previous_week" if previous <= at < week else None
             what, item = ev.get("what"), ev.get("item", "")
             if item and _advances_item(ev):
@@ -82,7 +100,13 @@ def totals(plan_dirs: list, now: dt.datetime) -> dict:
                 buckets[bucket]["verify_reopens"] += 1
         for (_item, reason), start in holds.items():
             _hours(buckets, reason + "_hours", start, now, previous, week, end)
-    return {**{key: {name: round(values[name], 1) if name.endswith("_hours") else int(values[name])
+        for item, start in waits.items():
+            _wait(buckets, item, start, now, previous, week, end, plan=str(d))
+    for values in buckets.values():
+        items = values.pop("_waited", set())
+        values["waited_items"] = len(items)
+        values["wait_hours_per_item"] = values["wait_hours"] / len(items) if items else 0.0
+    return {**{key: {name: round(values[name], 1) if "_hours" in name else int(values[name])
                     for name in KEYS} for key, values in buckets.items()}, "unknown": unknown}
 
 
@@ -91,3 +115,11 @@ def _hours(buckets, name, start, stop, previous, week, end):
         seconds = (min(stop, hi) - max(start, lo)).total_seconds()
         if seconds > 0:
             buckets[label][name] += seconds / 3600
+
+
+def _wait(buckets, item, start, stop, previous, week, end, plan=""):
+    """Wait-hours, split across the weeks they fall in; an item counts in each week it waited."""
+    _hours(buckets, "wait_hours", start, stop, previous, week, end)
+    for label, lo, hi in (("previous_week", previous, week), ("this_week", week, end)):
+        if start < hi and stop > lo:
+            buckets[label].setdefault("_waited", set()).add((plan, item))

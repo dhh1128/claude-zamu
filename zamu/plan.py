@@ -117,6 +117,9 @@ class Plan:
     #: Paths of tools the plan depends on beyond the account's skills, hooks, CLAUDE.md chain,
     #: settings, plugins and CLIs, which are found without being named.
     depends_on_tools: tuple[str, ...] = ()
+    #: A worker waiting, stuck, or quiet at an idle prompt this long wakes the PM with a round:
+    #: one line and its pane tail. 0 turns rounds off.
+    wait_rounds_minutes: float = 30.0
 
     def dependents(self, item_id: str) -> list[str]:
         return [i.id for i in self.items.values() if item_id in i.depends_on]
@@ -306,6 +309,10 @@ def parse(text: str, path: Path, name: str | None = None) -> Plan:
             if r not in pins:
                 raise PlanError(f"item {it.id!r} rests on pin {r!r}, which is not in [pins].")
     admit, admit_timeout = _admit(meta, f"{path} [plan]")
+    rounds = meta.get("wait_rounds_minutes", 30)
+    if isinstance(rounds, bool) or not isinstance(rounds, (int, float)) or rounds < 0:
+        raise PlanError(f"{path} [plan]: wait_rounds_minutes must be a number of minutes, "
+                        "0 or more (0 turns wait rounds off).")
     rules = str(meta.get("rules", "")).strip()
     plan = Plan(name=name or str(meta.get("name") or base.name), path=path, items=items,
                 common_brief=_path(str(meta.get("common_brief", "")), base),
@@ -315,7 +322,8 @@ def parse(text: str, path: Path, name: str | None = None) -> Plan:
                 pins=pins, watch_prs=_prs(meta.get("watch_prs"), f"{path} [plan]"),
                 admit=admit, admit_timeout=admit_timeout,
                 depends_on_tools=tuple(_path(t, base) for t in _strs(
-                    meta.get("depends_on_tools"), f"{path} [plan]", "depends_on_tools")))
+                    meta.get("depends_on_tools"), f"{path} [plan]", "depends_on_tools")),
+                wait_rounds_minutes=float(rounds))
     validate(plan)
     return plan
 

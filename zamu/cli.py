@@ -130,7 +130,7 @@ def _pane_activity(pane: str) -> float | None:
 
 def _pane_capture(pane: str) -> str | None:
     try:
-        r = subprocess.run(["tmux", "capture-pane", "-p", "-t", pane], capture_output=True,
+        r = subprocess.run(["tmux", "capture-pane", "-p", "-e", "-t", pane], capture_output=True,
                            text=True, timeout=5)
         return r.stdout if r.returncode == 0 else None
     except (OSError, UnicodeError, subprocess.TimeoutExpired):
@@ -331,6 +331,8 @@ def cmd_pulse(args) -> int:
     wake, quiet = engine.dep_pass(plan, d, w)
     for c in res["changes"] + wake + quiet:
         print(f"* {c}")
+    for r in res.get("rounds", []):
+        print(f"round: {r}")
     sys.stdout.write(render.board(plan, store.read(d), cfg, w.now()))
     return 0
 

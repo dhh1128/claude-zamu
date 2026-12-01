@@ -135,7 +135,7 @@ def test_pane_capture_reads_visible_screen_only_and_returns_none_on_failure(monk
 
     monkeypatch.setattr(cli.subprocess, "run", run)
     assert cli._pane_capture("%5") is None
-    assert calls == [["tmux", "capture-pane", "-p", "-t", "%5"]]
+    assert calls == [["tmux", "capture-pane", "-p", "-e", "-t", "%5"]]
 
 
 def test_reap_kills_only_what_no_live_worker_can_own(tmp_path):

@@ -71,10 +71,13 @@ class Tick:
     changes: list[str] = field(default_factory=list)
     attention: list[str] = field(default_factory=list)   # new since the last message
     errors: list[str] = field(default_factory=list)
+    #: Wait rounds: a worker each, its line and pane tail, already rationed by backoff.
+    rounds: list[str] = field(default_factory=list)
 
     @property
     def news(self) -> bool:
-        return bool(self.launched or self.changes or self.attention or self.errors)
+        return bool(self.launched or self.changes or self.attention or self.errors
+                    or self.rounds)
 
     def digest(self) -> str:
         parts = []
@@ -86,8 +89,13 @@ class Tick:
             parts.append("needs you: " + "; ".join(self.attention))
         if self.errors:
             parts.append("errors: " + "; ".join(self.errors))
-        return (f"zamu watch, plan {self.plan}: " + ". ".join(parts)
+        text = (f"zamu watch, plan {self.plan}: " + ". ".join(parts)
                 + f". Run `zamu board --plan {self.plan}`.")
+        if self.rounds:
+            text += ("\nrounds:\n" + "\n".join(self.rounds)
+                     + "\nClear each from the plan's rules, pm.md or the brief, a peer, or an "
+                       "easy-to-reverse decision of your own; ask Daniel only after those.")
+        return text
 
 
 def world_for(doc: dict[str, Any], cfg: config.Config,
@@ -112,8 +120,9 @@ def tick(plan_dir: Path, cfg: config.Config, base_world: Callable[[], engine.Wor
         return t
     t = Tick(plan.name)
     w = world_for(store.read(plan_dir), cfg, base_world)
-    t.changes += engine.pulse(plan, plan_dir, cfg, w, oracles_due=oracles_due,
-                              notify_parks=False)["changes"]
+    pulsed = engine.pulse(plan, plan_dir, cfg, w, oracles_due=oracles_due, notify_parks=False)
+    t.changes += pulsed["changes"]
+    t.rounds += pulsed.get("rounds", [])
     if oracles_due:
         # On the oracle cadence: a dozen local git reads, no fetch. CLI-only changes are logged
         # by dep_pass but do not wake the PM.

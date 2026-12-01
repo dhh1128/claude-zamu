@@ -169,6 +169,9 @@ def summary(plan: Plan, doc: dict[str, Any], cfg: Config, now: dt.datetime) -> d
             who = f"[{r['wid']}] " if r.get("wid") and r["wid"] != iid else ""
             active.append(f"{iid} {who}{sts[iid]} {r.get('worker', '-')} "
                           f"{_ago(r.get('last_report', ''), now)}: \"{_short(r.get('last_line', ''), 60)}\"")
+    worker_waits = [f"{w['item']} {'parked, ' if w['parked'] else ''}{w['state']} "
+                    f"{engine._age(w['minutes'])}: \"{_short(w['line'], 70)}\""
+                    for w in engine.waits(plan, doc, now)]
     launch = graph.launchable(plan, sts)
     waiting = []
     eligible = []
@@ -227,7 +230,7 @@ def summary(plan: Plan, doc: dict[str, Any], cfg: Config, now: dt.datetime) -> d
     return {"plan": plan.name, "date": now.date().isoformat(), "workers": [used, cap],
             "elsewhere": elsewhere,
             "counts": counts, "attention": attention, "info": info,
-            "active": active, "parked": parked,
+            "active": active, "parked": parked, "waits": worker_waits,
             "launchable": launch, "idle_workers": idle, "unknown_workers": unknown,
             "budgets": readings,
             "admit": admit_line(plan, doc, now),
@@ -264,6 +267,9 @@ def board(plan: Plan, doc: dict[str, Any], cfg: Config, now: dt.datetime) -> str
     if s["info"]:
         out.append("info:")
         out += [f"  {line}" for line in s["info"]]
+    if s["waits"]:
+        out.append("waits, oldest first:")
+        out += [f"  {w}" for w in s["waits"]]
     if s["active"]:
         out.append("active:")
         out += [f"  {a}" for a in s["active"]]

@@ -94,3 +94,29 @@ def _last_worker_line(lines: list[str], skip: set[int]) -> str | None:
         if i not in skip and not _chrome(line):
             return " ".join(line.removeprefix("• ").split())
     return None
+
+
+DIM_SPAN = re.compile(r"\x1b\[2m.*?(?:\x1b\[(?:0|22)?m|$)")
+TAIL_LINES = 15
+
+
+def tail(capture: str, n: int = TAIL_LINES) -> list[str]:
+    """The last `n` non-blank lines of an escape-preserving capture, ANSI stripped.
+
+    On a prompt line (`❯` or `›`), dim text is Claude Code's automatic suggestion, not anything
+    the worker said or anyone typed, so it is cut before the escapes are stripped; a prompt left
+    empty by that is chrome and dropped. Lines made only of box-drawing characters are dropped
+    too. Everything else on the screen is kept as it reads, because the PM is deciding what the
+    worker is asking and should see it, not zamu's guess at it.
+    """
+    out = []
+    for raw in capture.splitlines():
+        bare = ANSI.sub("", raw).strip().strip(BOX + " ")
+        if bare.startswith(("❯", "›")):
+            raw = DIM_SPAN.sub("", raw)
+            if not ANSI.sub("", raw).strip().strip(BOX + " ")[1:].strip():
+                continue
+        line = ANSI.sub("", raw).rstrip()
+        if line.strip().strip(BOX + " "):
+            out.append(line)
+    return out[-n:] if n else []

@@ -290,6 +290,13 @@ def park_due(plan: Plan, plan_dir: Path, cfg: Config, world: World) -> list[str]
                 continue
             dirty = [line[3:] for line in out.splitlines() if len(line) >= 4]
             reason = blocked or f"pane quiet and process tree idle for {cfg.park_after_minutes:g}m"
+            # The window is about to close, and with it the only record of what the worker
+            # last showed; a wait round on a parked worker reads this instead.
+            capture = world.pane_capture(pane)
+            tail = pane_mod.tail(capture) if capture is not None else None
+            wait_since = (rec.get("last_report") if blocked else
+                          _iso(max(t for t in (stable, last, dt.datetime.fromtimestamp(
+                              activity, dt.timezone.utc).replace(microsecond=0)) if t)))
             asks = sorted(set(ASK_IDS.findall(reason)))
             open_asks = world.coord.open_asks(it.repo) if asks else None
             try:
@@ -308,7 +315,8 @@ def park_due(plan: Plan, plan_dir: Path, cfg: Config, world: World) -> list[str]
                              "last_report": rec.get("last_report", ""),
                              "last_line": rec.get("last_line", ""), "dirty": dirty,
                              "session": session, "engine": rec.get("engine", "claude"),
-                             "worktree": rec["worktree"]}
+                             "worktree": rec["worktree"], "tail": tail,
+                             "wait_since": wait_since}
             wid = rec.get("wid")
             if wid in doc.get("workers", {}):
                 doc["workers"][wid]["worker"] = "parked"
@@ -575,7 +583,125 @@ def pulse(plan: Plan, plan_dir: Path, cfg: Config, world: World,
         for change in parked:
             _message_pm(pm, world, plan.name, change, change.partition(": ")[2])
     changes += parked
-    return {"changes": changes}
+    return {"changes": changes, "rounds": wait_rounds(plan, plan_dir, world)}
+
+
+# --- wait rounds --------------------------------------------------------------------------
+
+ROUND_CAP_DAYS = 14.0   # the backoff ceiling for an item with no nag_after of its own
+
+
+def _age(minutes: float) -> str:
+    m = int(minutes)
+    return f"{m}m" if m < 120 else f"{m // 60}h" if m < 48 * 60 else f"{m // 1440}d"
+
+
+def waits(plan: Plan, doc: dict[str, Any], now: dt.datetime) -> list[dict[str, Any]]:
+    """Every worker waiting on something, oldest first: reported, stuck, quiet or parked.
+
+    A quiet pane counts only with proof that its process tree was idle as well (park-idle's
+    sample: no process beyond the shell and the engine, CPU unchanged). A quiet pane over a
+    busy tree is a worker waiting on CI or a merge tool, which is not a question for anyone,
+    and a pane whose tree could not be read is not proof of anything.
+    """
+    sts = graph.states(plan, doc)
+    out = []
+    for iid in plan.items:
+        rec = doc.get("items", {}).get(iid, {})
+        st = sts[iid]
+        flag = "stuck" if rec.get("stuck") else "waiting" if rec.get("waiting") else ""
+        since: dt.datetime | None = None
+        parked = st in graph.PARKED
+        if parked:
+            info = rec.get("parked", {})
+            kind = flag or "quiet"
+            since = (_parse(info.get("wait_since", "")) or _parse(rec.get("last_report", ""))
+                     or _parse(info.get("at", "")))
+            line = rec.get(flag) if flag else info.get("reason", "")
+        elif st in graph.ACTIVE and flag:
+            kind, since, line = flag, _parse(rec.get("last_report", "")), rec[flag]
+        elif st == "running" and rec.get("pane") and rec.get("worker") != "dead":
+            sample = rec.get("park_sample", {})
+            activity = rec.get("pane_activity")
+            idle = _parse(sample.get("since", ""))
+            last = _parse(rec.get("last_report", ""))
+            if (activity is None or idle is None or len(sample.get("cpu", {})) > 2
+                    or sample.get("last_report") != rec.get("last_report")):
+                continue
+            quiet = dt.datetime.fromtimestamp(activity, dt.timezone.utc).replace(microsecond=0)
+            kind, since = "quiet", max(t for t in (quiet, idle, last) if t)
+            line = rec.get("pane_quote") or "pane quiet"
+        else:
+            continue
+        if since is None:
+            continue
+        on_pm = bool(flag == "waiting" and rec.get("wait_target", {}).get("kind") == "pm")
+        out.append({"item": iid, "state": kind, "parked": parked, "since": since, "on_pm": on_pm,
+                    "minutes": max((now - since).total_seconds() / 60, 0.0), "line": line,
+                    "tail": rec.get("parked", {}).get("tail") if parked else None})
+    out.sort(key=lambda w: (w["since"], w["item"]))
+    return out
+
+
+def wait_rounds(plan: Plan, plan_dir: Path, world: World) -> list[str]:
+    """Wake the PM about each worker that has waited `wait_rounds_minutes`, once per round.
+
+    A round is one line per worker -- item, state, minutes waited, the line it is waiting on --
+    and the last lines of its pane, so the PM can answer without opening the window or reading
+    the transcript. The same wait comes round again only after doubling backoff, capped at the
+    item's nag_after (or 14 days); a fresh report starts a new wait. The pane is captured
+    outside the lock, and a round is recorded only if the wait it describes is still the one on
+    disk.
+    """
+    threshold = plan.wait_rounds_minutes
+    now = world.now()
+    snap = store.read(plan_dir)
+    due: dict[str, dict[str, Any]] = {}
+    for w in waits(plan, snap, now) if threshold > 0 else ():
+        if w["on_pm"]:
+            continue  # queued by the PM itself: a round would only remind it of its own queue
+        r = snap["items"][w["item"]].get("round", {})
+        if r.get("since") == _iso(w["since"]) and r.get("state") == w["state"]:
+            nxt = _parse(r.get("next", ""))
+            if nxt is None or now < nxt:
+                continue
+        elif w["minutes"] < threshold:
+            continue
+        if not w["parked"]:
+            capture = world.pane_capture(snap["items"][w["item"]]["pane"])
+            w["tail"] = pane_mod.tail(capture) if capture is not None else None
+        due[w["item"]] = w
+    blocks = []
+    with store.transaction(plan_dir) as doc:
+        current = {w["item"]: w for w in (waits(plan, doc, now) if threshold > 0 else ())}
+        for iid, rec in doc.get("items", {}).items():
+            if iid not in current:
+                rec.pop("round", None)
+        for iid, w in due.items():
+            cur = current.get(iid)
+            if cur is None or cur["since"] != w["since"] or cur["state"] != w["state"]:
+                continue
+            rec = doc["items"][iid]
+            old = rec.get("round", {})
+            same = old.get("since") == _iso(w["since"]) and old.get("state") == w["state"]
+            count = old.get("count", 0) + 1 if same else 1
+            cap = (plan.items[iid].nag_after_days or ROUND_CAP_DAYS) * 1440
+            interval = min(threshold * 2 ** count, cap)
+            rec["round"] = {"since": _iso(w["since"]), "state": w["state"], "count": count,
+                            "at": _iso(now), "next": _iso(now + dt.timedelta(minutes=interval))}
+            state = f"parked, {w['state']}" if w["parked"] else w["state"]
+            head = (f"{iid}: {state} {_age(w['minutes'])}, "
+                    f"\"{' '.join(str(w['line']).split())[:160]}\"")
+            if rec.get("last_line") and rec.get("last_line") != w["line"]:
+                head += f"; last report \"{' '.join(rec['last_line'].split())[:120]}\""
+            tail = w["tail"]
+            body = ([f"    | {line}" for line in tail] if tail else
+                    ["    | (pane: could not capture)"] if tail is None else
+                    ["    | (pane: nothing visible)"])
+            blocks.append("\n".join([head] + body))
+            _event(plan_dir, now, iid, "wait_round", state=w["state"], since=_iso(w["since"]),
+                   count=count)
+    return blocks
 
 
 def _apply_prs(plan_dir: Path, doc: dict[str, Any], reads: dict[str, Any], cfg: Config,

@@ -438,6 +438,7 @@ def snapshot(cfg: Config, world: World, *, claude_projects: Path | None = None,
     saved = budgets.read() if cfg.budgets else {}
     readings = {e: (saved or {}).get(e, {"verdict": "unknown", "why": "no reading yet"}) for e in cfg.budgets}
     plans, waits, peer_waits, active_by_repo, pins = [], [], [], defaultdict(list), []
+    worker_waits = []
     detail = {"now": now.isoformat(), "workers": [], "risks": [], "landed": [], "landed_unknown": []}
     for plan, doc, sts, ws in entries:
         windows: dict[str, str] = {}
@@ -501,6 +502,10 @@ def snapshot(cfg: Config, world: World, *, claude_projects: Path | None = None,
                     peer_waits.append(row)
                 else:
                     waits.append(row)
+        for w in engine.waits(plan, doc, now):
+            worker_waits.append({"id": f"{plan.name}/{w['item']}", "state": w["state"],
+                                 "parked": w["parked"], "since": w["since"].isoformat(),
+                                 "age": engine._age(w["minutes"]), "line": w["line"]})
         for name, pin in plan.pins.items():
             if pin.repo:
                 pins.append((plan.name, name, pin.repo))
@@ -556,6 +561,7 @@ def snapshot(cfg: Config, world: World, *, claude_projects: Path | None = None,
     plans.sort(key=lambda p: (-p["slots"], -(p["rss_bytes"] or 0), p["name"]))
     waits.sort(key=lambda w: (-w["unblocks"], w["id"]))
     peer_waits.sort(key=lambda w: (-w["unblocks"], w["id"]))
+    worker_waits.sort(key=lambda w: (w["since"], w["id"]))
     conflicts = []
     for repo, ids in active_by_repo.items():
         if len({i.split("/", 1)[0] for i in ids}) > 1:
@@ -575,7 +581,7 @@ def snapshot(cfg: Config, world: World, *, claude_projects: Path | None = None,
     result = {"box": {"workers": workers, "used": len(all_workers) + len(extra), "cap": cfg.max_workers,
                     "engine_caps": cfg.engine_caps, "admission": admission, "admission_why": why,
                     "budgets": readings, "watcher": watcher}, "plans": plans, "waiting": waits,
-            "peer_waiting": peer_waits,
+            "peer_waiting": peer_waits, "worker_waits": worker_waits,
             "conflicts": conflicts, "errors": errors, "friction": friction_data}
     if dashboard:
         result["dashboard"] = detail
@@ -619,7 +625,8 @@ def board(data: dict[str, Any]) -> str:
                   "admission_hours": "admission hours", "budget_holds": "budget holds",
                   "budget_hours": "budget hours", "admit_holds": "plan admit holds",
                   "admit_hours": "plan admit hours", "nagged_waits": "past nag", "pm_reports": "PM reports",
-                  "verify_reopens": "verify reopens"}
+                  "verify_reopens": "verify reopens", "waited_items": "workers waited",
+                  "wait_hours": "worker wait hours", "wait_hours_per_item": "wait hours per item"}
         current, previous = fr["this_week"], fr["previous_week"]
         counts = [f"{label} {current[key]:g} ({current[key] - previous[key]:+g})"
                   for key, label in labels.items() if current[key] or previous[key]]
@@ -656,6 +663,12 @@ def dashboard(data: dict[str, Any], scope: str | None) -> str:
     lines.append("Waiting on peers or PM:")
     lines.extend(f"  {w['id']} on {w['on']} (+{w['unblocks']}) {w['text']} — {w['window']}" for w in peer_waits)
     if not peer_waits:
+        lines.append("  none")
+    stalled = [w for w in data.get("worker_waits", []) if selected(w["id"])]
+    lines.append("Workers waiting, oldest first:")
+    lines.extend(f"  {w['id']} {'parked, ' if w['parked'] else ''}{w['state']} {w['age']}: "
+                 f"{' '.join(str(w['line']).split())}" for w in stalled)
+    if not stalled:
         lines.append("  none")
     workers = [w for w in detail["workers"] if selected(w["id"])]
     lines.append("Running:")
