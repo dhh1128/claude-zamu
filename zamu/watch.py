@@ -114,6 +114,13 @@ def tick(plan_dir: Path, cfg: config.Config, base_world: Callable[[], engine.Wor
     w = world_for(store.read(plan_dir), cfg, base_world)
     t.changes += engine.pulse(plan, plan_dir, cfg, w, oracles_due=oracles_due,
                               notify_parks=False)["changes"]
+    if oracles_due:
+        # On the oracle cadence: a dozen local git reads, no fetch. CLI-only changes are logged
+        # by dep_pass but do not wake the PM.
+        try:
+            t.changes += engine.dep_pass(plan, plan_dir, w)[0]
+        except (store.StoreError, OSError) as e:
+            t.errors.append(f"could not check tool versions: {e}")
 
     # The plan's own admit hook is asked once, and only when something could start; while it
     # holds, no path below would get past commit_launch, so none is tried.

@@ -19,7 +19,7 @@ from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any, Callable
 
-from . import budgets, graph, launch as launch_mod, oracles, pane as pane_mod, plan_admit as admit_mod, procs as procs_mod, prwatch, store
+from . import budgets, deps as deps_mod, graph, launch as launch_mod, oracles, pane as pane_mod, plan_admit as admit_mod, procs as procs_mod, prwatch, store
 from .config import Config, ConfigError, ModelSpec
 from .coord import Coord
 from .plan import Item, Plan
@@ -68,6 +68,9 @@ class World:
     #: Admit readings this World has already taken, by plan directory. A World lives for one
     #: command or one watcher tick, so a plan's hook runs at most once in either.
     admit_seen: dict = field(default_factory=dict)
+    #: The tool sources a plan depends on (deps.discover by default), for dependency drift.
+    dep_sources: "Callable[[Plan], list[deps_mod.Source]] | None" = None
+    which: Callable[[str], "str | None"] = deps_mod.default_which
 
 
 class EngineError(RuntimeError):
@@ -1494,6 +1497,9 @@ def commit_launch(plan: Plan, plan_dir: Path, cfg: Config, world: World,
             raise AdmitHeld(f"plan {plan.name}'s admit hook holds launches, so {ln.item} waits: "
                             f"{admit_mod.describe(reading)}. A launch the user directs can pass "
                             "--admit-override WHY.")
+    # Read outside the locks: a dozen git calls. A resumed conversation still holds the skill
+    # text it loaded before, so it keeps its old baseline (below).
+    dep_base = worker_dep_baseline(plan, world)
     # Two PMs launching at once could each see the last free slot. The machine lock makes the
     # check-then-launch atomic across plans; the plan lock below still guards this plan's state.
     with store.locked(config.home(), wait=120), store.locked(plan_dir):
@@ -1554,6 +1560,12 @@ def commit_launch(plan: Plan, plan_dir: Path, cfg: Config, world: World,
         _register_worker(doc, rec["wid"], engine, rec.get("session", ""), rec["pane"],
                          ln.worktree, ln.item, ours=True, token=ln.token)
         rec["last_line"] = "relaunched" if ln.resume else "launched"
+        if not ((ln.resume or was_parked) and rec.get("deps_base")):
+            rec.pop("deps_told", None)
+            if dep_base is None:
+                rec.pop("deps_base", None)
+            else:
+                rec["deps_base"] = dep_base
         store.write(plan_dir, doc)
         _event(plan_dir, now, ln.item, "relaunch" if ln.resume else "launch",
                session=ln.session, pane=got.get("pane", ""), worktree=ln.worktree)
@@ -2203,3 +2215,184 @@ def reap(plan: Plan, plan_dir: Path, cfg: Config, world: World, go: bool,
         else:
             out.append(f"would kill  {line}")
     return out
+
+
+# --- dependency drift ------------------------------------------------------------------------
+
+def dep_sources(plan: Plan, world: World) -> "list[deps_mod.Source] | None":
+    """The tool sources this plan's sessions depend on, or None when they could not be found."""
+    try:
+        if world.dep_sources is not None:
+            return world.dep_sources(plan)
+        return deps_mod.discover(deps_mod.config_dir(), deps_mod.cli_names(), world.which,
+                                 plan.depends_on_tools)
+    except OSError:
+        return None
+
+
+def _dep_snaps(sources: "list[deps_mod.Source]") -> dict[str, dict[str, Any] | None]:
+    return {s.key: deps_mod.snapshot(s) for s in sources}
+
+
+def _snap_id(snap: dict[str, Any]) -> str:
+    return str(snap.get("head") or snap.get("sha") or snap.get("hash") or "")
+
+
+def dep_baseline(plan: Plan, plan_dir: Path, world: World, why: str = "pm") -> str:
+    """Record what every tool source is now, as the version the PM session started on.
+
+    Run when a PM starts, restarts or attaches, and by `zamu pm rebaseline` after the PM has
+    acted on a change. A source that cannot be read is left out of the baseline, and the next
+    check reports it once as unreadable.
+    """
+    sources = dep_sources(plan, world)
+    if sources is None:
+        return "tools baseline: could not find the tool sources; nothing recorded"
+    snaps = _dep_snaps(sources)
+    now = world.now()
+    with store.transaction(plan_dir) as doc:
+        good = {k: v for k, v in snaps.items() if v is not None}
+        doc["deps"] = {"at": _iso(now), "base": good, "seen": dict(good), "changes": {},
+                       "unreadable": []}
+    _event(plan_dir, now, "", "deps_baseline", why=why, sources=len(good),
+           unreadable=len(snaps) - len(good))
+    bad = sorted(s.label for s in sources if snaps[s.key] is None)
+    return (f"tools baseline: {len(good)} sources recorded"
+            + (f"; unreadable: {', '.join(bad)}" if bad else ""))
+
+
+def worker_dep_baseline(plan: Plan, world: World) -> dict[str, Any] | None:
+    """The sources' versions at a worker's launch, so it is told only about later changes."""
+    sources = dep_sources(plan, world)
+    if sources is None:
+        return None
+    return {k: v for k, v in _dep_snaps(sources).items() if v is not None}
+
+
+def _dep_action(classes: dict[str, list[str]], skill_paths: dict[str, str]) -> str:
+    acts = []
+    if deps_mod.SESSION in classes:
+        acts.append("continue-handoff at the next quiet point")
+    for name in deps_mod.skills_in(classes):
+        where = skill_paths.get(name, "")
+        acts.append(f"read {where or 'the new ' + name + ' SKILL.md'} before next using {name}")
+    return "; ".join(acts) or "nothing to do"
+
+
+def _subjects(subjects: list[str], n: int = 3) -> str:
+    if not subjects:
+        return ""
+    more = f" (+{len(subjects) - n} more)" if len(subjects) > n else ""
+    return " — " + "; ".join(subjects[:n]) + more
+
+
+def dep_pass(plan: Plan, plan_dir: Path, world: World) -> tuple[list[str], list[str]]:
+    """Compare every tool source with the PM's baseline and each worker's; report each change once.
+
+    Returns (lines that need the PM, lines that need nothing). A change only to CLIs needs
+    nothing, since a CLI runs fresh on every call, so it is recorded but does not wake the PM.
+    Live workers are told, once, about a changed skill their current step uses.
+    """
+    sources = dep_sources(plan, world)
+    if sources is None:
+        return [], []
+    snaps = _dep_snaps(sources)
+    snap = store.read(plan_dir)
+    dd = snap.get("deps")
+    now = world.now()
+    wake: list[str] = []
+    quiet: list[str] = []
+    updates: dict[str, tuple[dict[str, Any] | None, dict[str, Any], dict[str, Any] | None]] = {}
+    unread = set((dd or {}).get("unreadable", []))
+    if dd:
+        base, seen = dd.get("base", {}), dd.get("seen", {})
+        for s in sources:
+            cur = snaps[s.key]
+            if cur is None:
+                if s.key not in unread:
+                    unread.add(s.key)
+                    wake.append(f"tools: {s.label} unreadable ({s.key}); not counted as a change")
+                continue
+            unread.discard(s.key)
+            prev = seen.get(s.key)
+            if deps_mod.same(cur, prev):
+                continue
+            b = base.get(s.key)
+            new = deps_mod.diff(s, prev if prev is not None else b, cur)
+            cum = deps_mod.diff(s, b, cur) if b is not None else new
+            paths = {n: deps_mod.skill_path(s, cur, n) for n in deps_mod.skills_in(cum["classes"])}
+            rec = ({"label": s.label, "classes": cum["classes"], "subjects": cum["subjects"],
+                    "skills": paths} if cum["classes"] and not deps_mod.same(cur, b) else None)
+            updates[s.key] = (prev, cur, rec)
+            if not new["classes"]:
+                continue
+            line = (f"tools: {s.label} changed ({deps_mod.describe(new['classes'], s.label)})"
+                    + _subjects(new["subjects"]) + f"; {_dep_action(new['classes'], paths)}")
+            (quiet if set(new["classes"]) == {deps_mod.CLI} else wake).append(line)
+
+    tells: list[tuple[str, str, str]] = []
+    sts = graph.states(plan, snap)
+    for iid, it in plan.items.items():
+        rec = snap.get("items", {}).get(iid, {})
+        wbase = rec.get("deps_base")
+        if (it.kind != "build" or sts[iid] not in graph.ACTIVE or not wbase
+                or rec.get("worker") in ("dead", "parked")):
+            continue
+        want = deps_mod.step_skills(sts[iid])
+        told = set(rec.get("deps_told", []))
+        for s in sources:
+            cur, wb = snaps[s.key], wbase.get(s.key)
+            if cur is None or wb is None or deps_mod.same(cur, wb):
+                continue
+            d = deps_mod.diff(s, wb, cur)
+            for name in deps_mod.skills_in(d["classes"]):
+                tag = f"{s.key}@{_snap_id(cur)}:{name}"
+                if name in want and tag not in told:
+                    text = (f"zamu: the {name} skill changed since you started"
+                            + _subjects(d["subjects"]) + ". The text you loaded is the old one, "
+                            "and invoking the skill again does not reload it. Before your next "
+                            f"step that uses {name}, read {deps_mod.skill_path(s, cur, name)}.")
+                    tells.append((iid, tag, text))
+
+    if dd:
+        with store.transaction(plan_dir) as doc:
+            live = doc.get("deps")
+            if live and live.get("at") == dd.get("at"):
+                for key, (prev, cur, rec) in updates.items():
+                    if live["seen"].get(key) != prev:
+                        continue  # another pass got here first and reported it
+                    live["seen"][key] = cur
+                    if rec is None:
+                        live["changes"].pop(key, None)
+                    else:
+                        live["changes"][key] = rec
+                live["unreadable"] = sorted(unread)
+            else:
+                wake, quiet = [], []
+        for line in wake + quiet:
+            _event(plan_dir, now, "", "deps", line=line)
+    for iid, tag, text in tells:
+        try:
+            tell(plan, plan_dir, world, iid, text)
+        except EngineError:
+            continue  # tried again next pass, as owed PR news is
+        with store.transaction(plan_dir) as doc:
+            r = doc.setdefault("items", {}).setdefault(iid, {})
+            r["deps_told"] = sorted(set(r.get("deps_told", [])) | {tag})
+        wake.append(f"tools: told {iid} its {tag.rpartition(':')[2]} skill changed")
+    return wake, quiet
+
+
+def deps_line(doc: dict[str, Any]) -> str:
+    """The board's `tools:` line, or empty when nothing changed since the PM's baseline."""
+    dd = doc.get("deps") or {}
+    changes = dd.get("changes") or {}
+    unread = dd.get("unreadable") or []
+    if not changes and not unread:
+        return ""
+    out = []
+    if changes:
+        out.append(f"{len(changes)} changed since PM start ({deps_mod.merge_describe(changes)})")
+    if unread:
+        out.append(f"{len(unread)} unreadable")
+    return "; ".join(out)

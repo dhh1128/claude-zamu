@@ -328,7 +328,8 @@ def cmd_pulse(args) -> int:
     cfg = config.load()
     w = world()
     res = engine.pulse(plan, d, cfg, w)
-    for c in res["changes"]:
+    wake, quiet = engine.dep_pass(plan, d, w)
+    for c in res["changes"] + wake + quiet:
         print(f"* {c}")
     sys.stdout.write(render.board(plan, store.read(d), cfg, w.now()))
     return 0
@@ -503,14 +504,18 @@ def cmd_attach(args) -> int:
         raise ConfigError("give --target: this session's name, pane or session id, as "
                           "session-coord msg accepts it.")
     repo = str(Path(args.repo or os.getcwd()).expanduser().resolve())
-    print(engine.attach(d, world(), repo, target, os.environ.get("TMUX_PANE", ""),
-                        _tmux_session()))
+    w = world()
+    print(engine.attach(d, w, repo, target, os.environ.get("TMUX_PANE", ""), _tmux_session()))
+    print(engine.dep_baseline(_plan, d, w, why="attach"))
     return 0
 
 
 def cmd_pm(args) -> int:
     d = config.resolve_plan_dir(args.name)
     plan = load(d / "plan.toml", name=d.name)
+    if args.action == "rebaseline":
+        print(engine.dep_baseline(plan, d, world(), why="rebaseline"))
+        return 0
     cfg = config.load()
     w = world()
     ln = engine.prepare_pm(plan, d, cfg, w, args.action, args.tmux_session or "")
@@ -519,6 +524,7 @@ def cmd_pm(args) -> int:
     if args.go:
         got = engine.commit_pm(plan, d, cfg, w, ln, args.action)
         print(f"# started PM for {plan.name} in pane {got.get('pane', '?')}")
+        print("# " + engine.dep_baseline(plan, d, w, why=args.action))
     else:
         print("# dry run: nothing was executed. Add --go to start a fresh PM.")
     return 0
@@ -731,6 +737,10 @@ def build_parser() -> argparse.ArgumentParser:
         ps.add_argument("--tmux-session", help="tmux session for the new PM window")
         ps.add_argument("--go", action="store_true", help="execute the printed command")
         ps.set_defaults(func=cmd_pm)
+    ps = pm.add_parser("rebaseline", help="record the current tool versions as what the PM "
+                                          "runs on, after acting on a tools change")
+    ps.add_argument("name", help="plan name or path")
+    ps.set_defaults(func=cmd_pm)
     s = sub.add_parser("prs", help="watched pull requests: what was last seen, and open changes")
     plan_arg(s)
     s.add_argument("--check", action="store_true", help="read every watched PR now")

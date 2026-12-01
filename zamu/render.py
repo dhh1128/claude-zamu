@@ -231,6 +231,7 @@ def summary(plan: Plan, doc: dict[str, Any], cfg: Config, now: dt.datetime) -> d
             "launchable": launch, "idle_workers": idle, "unknown_workers": unknown,
             "budgets": readings,
             "admit": admit_line(plan, doc, now),
+            "tools": engine.deps_line(doc),
             "slots": max(cap - used, 0), "waiting": waiting,
             "blocked": blocked, "done": [i for i in plan.items if sts[i] == "done"],
             "states": sts}
@@ -255,6 +256,8 @@ def board(plan: Plan, doc: dict[str, Any], cfg: Config, now: dt.datetime) -> str
         out.append('budgets: ' + ' · '.join(parts))
     if s["admit"]:
         out.append(f"admit: {s['admit']}")
+    if s["tools"]:
+        out.append(f"tools: {s['tools']}")
     if s["attention"]:
         out.append("attention:")
         out += [f"  {a}" for a in s["attention"]]
