@@ -120,17 +120,22 @@ def _infer(path: Path) -> str:
 
 def _plugins(cdir: Path) -> list[Source]:
     record = cdir / "plugins" / "installed_plugins.json"
+    if not record.exists():
+        return []
     try:
         doc = json.loads(record.read_text())
     except (OSError, ValueError):
-        return []
+        doc = None
     try:
         markets = json.loads((cdir / "plugins" / "known_marketplaces.json").read_text())
     except (OSError, ValueError):
         markets = {}
     plugins = doc.get("plugins") if isinstance(doc, dict) else None
     if not isinstance(plugins, dict):
-        return []
+        # A record that exists but cannot be understood is one unreadable source, so the PM
+        # hears about it rather than getting a baseline with no plugins in it.
+        return [Source(key="plugin:?", kind="plugin", label="installed_plugins.json",
+                       record=str(record))]
     if not isinstance(markets, dict):
         markets = {}
     out = []
@@ -227,7 +232,10 @@ def snapshot(src: Source) -> dict[str, Any] | None:
         return None
     if not Path(rec["installPath"]).is_dir():
         return None  # the install it names is gone: could not look, not unchanged
-    return {"sha": rec.get("gitCommitSha") or rec.get("version", ""), "path": rec["installPath"]}
+    sha = rec.get("gitCommitSha") or rec.get("version") or ""
+    if not isinstance(sha, str):
+        return None
+    return {"sha": sha, "path": rec["installPath"]}
 
 
 def same(a: dict[str, Any] | None, b: dict[str, Any] | None) -> bool:

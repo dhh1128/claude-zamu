@@ -2301,11 +2301,13 @@ def dep_pass(plan: Plan, plan_dir: Path, world: World) -> tuple[list[str], list[
     snap = store.read(plan_dir)
     dd = snap.get("deps")
     now = world.now()
-    wake: list[str] = []
-    quiet: list[str] = []
+    # Lines are kept with the source they are about until the write, so a pass that loses a
+    # race drops exactly its own lines, never another source's with the same text.
+    wake_k: list[tuple[str, str]] = []
+    quiet_k: list[tuple[str, str]] = []
     updates: dict[str, tuple[dict[str, Any] | None, dict[str, Any], dict[str, Any] | None]] = {}
     unread = set((dd or {}).get("unreadable", []))
-    lines_by_key: dict[str, str] = {}
+    readable: set[str] = set()
     if dd:
         base, seen = dd.get("base", {}), dd.get("seen", {})
         for s in sources:
@@ -2313,9 +2315,11 @@ def dep_pass(plan: Plan, plan_dir: Path, world: World) -> tuple[list[str], list[
             if cur is None:
                 if s.key not in unread:
                     unread.add(s.key)
-                    wake.append(f"tools: {s.label} unreadable ({s.key}); not counted as a change")
+                    wake_k.append((s.key, f"tools: {s.label} unreadable ({s.key}); "
+                                          "not counted as a change"))
                 continue
             unread.discard(s.key)
+            readable.add(s.key)
             prev = seen.get(s.key)
             if deps_mod.same(cur, prev):
                 continue
@@ -2330,8 +2334,7 @@ def dep_pass(plan: Plan, plan_dir: Path, world: World) -> tuple[list[str], list[
                 continue
             line = (f"tools: {s.label} changed ({deps_mod.describe(new['classes'], s.label)})"
                     + _subjects(new["subjects"]) + f"; {_dep_action(new['classes'], paths)}")
-            (quiet if set(new["classes"]) == {deps_mod.CLI} else wake).append(line)
-            lines_by_key[s.key] = line
+            (quiet_k if set(new["classes"]) == {deps_mod.CLI} else wake_k).append((s.key, line))
         # A baselined source that discovery no longer finds (a removed settings.json, an
         # uninstalled plugin) could not be looked at: said once, never as a change.
         found = {s.key for s in sources}
@@ -2339,8 +2342,8 @@ def dep_pass(plan: Plan, plan_dir: Path, world: World) -> tuple[list[str], list[
         for key in sorted(set(base) - found):
             if key not in unread:
                 unread.add(key)
-                wake.append(f"tools: {labels.get(key, key)} no longer found ({key}); "
-                            "not counted as a change")
+                wake_k.append((key, f"tools: {labels.get(key, key)} no longer found ({key}); "
+                                    "not counted as a change"))
 
     tells: list[tuple[str, str, str]] = []
     sts = graph.states(plan, snap)
@@ -2366,25 +2369,27 @@ def dep_pass(plan: Plan, plan_dir: Path, world: World) -> tuple[list[str], list[
                             f"step that uses {name}, read {deps_mod.skill_path(s, cur, name)}.")
                     tells.append((iid, tag, text))
 
+    wake: list[str] = []
+    quiet: list[str] = []
     if dd:
         with store.transaction(plan_dir) as doc:
             live = doc.get("deps")
             if live and live.get("at") == dd.get("at"):
+                drop: set[str] = set()
                 for key, (prev, cur, rec) in updates.items():
                     if live["seen"].get(key) != prev:
-                        # Another pass got here first and reported it; do not say it twice.
-                        stale = lines_by_key.get(key)
-                        wake = [ln for ln in wake if ln != stale]
-                        quiet = [ln for ln in quiet if ln != stale]
+                        drop.add(key)  # another pass got here first and reported it
                         continue
                     live["seen"][key] = cur
                     if rec is None:
                         live["changes"].pop(key, None)
                     else:
                         live["changes"][key] = rec
-                live["unreadable"] = sorted(unread)
-            else:
-                wake, quiet = [], []
+                was = set(live.get("unreadable", []))
+                drop |= (unread - set(dd.get("unreadable", []))) & was  # already said
+                live["unreadable"] = sorted((was | unread) - readable)
+                wake = [ln for k, ln in wake_k if k not in drop]
+                quiet = [ln for k, ln in quiet_k if k not in drop]
         for line in wake + quiet:
             _event(plan_dir, now, "", "deps", line=line)
     for iid, tag, text in tells:

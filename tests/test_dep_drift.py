@@ -392,13 +392,17 @@ def test_a_plugin_whose_install_is_gone_is_unreadable(tmp_path):
     assert deps.snapshot(src) is None
 
 
-@pytest.mark.parametrize("body", ['{"plugins": ["bad"]}', '["x"]', '{"plugins": {"p@m": 3}}'])
-def test_wrong_shaped_plugin_records_do_not_crash(tmp_path, body):
+@pytest.mark.parametrize("body", ['{"plugins": ["bad"]}', '["x"]', '{"plugins": {"p@m": 3}}',
+                                  '{"plugins": []}', "not json",
+                                  '{"plugins": {"p@m": [{"installPath": "%s", '
+                                  '"gitCommitSha": ["bad-sha"]}]}}'])
+def test_wrong_shaped_plugin_records_are_unreadable_not_crashes_or_silence(tmp_path, body):
     (tmp_path / "plugins").mkdir()
-    (tmp_path / "plugins" / "installed_plugins.json").write_text(body)
+    (tmp_path / "plugins" / "installed_plugins.json").write_text(
+        body.replace("%s", str(tmp_path)))
     (tmp_path / "plugins" / "known_marketplaces.json").write_text('["bad"]')
-    for s in deps.discover(tmp_path, (), lambda n: None):
-        assert deps.snapshot(s) is None
+    sources = deps.discover(tmp_path, (), lambda n: None)
+    assert sources and all(deps.snapshot(s) is None for s in sources)
 
 
 def test_a_change_another_pass_already_reported_is_not_said_again(box, tmp_path, monkeypatch):
@@ -426,3 +430,40 @@ def test_the_service_carries_the_account_config_dir(tmp_path):
     _, _, _, unit = watch.service_files(tmp_path, {"CLAUDE_CONFIG_DIR": "/x/claude"})
     assert 'Environment="CLAUDE_CONFIG_DIR=/x/claude"' in unit
     assert "CLAUDE_CONFIG_DIR" in watch.SERVICE_ENV and "ZAMU_DEP_CLIS" in watch.SERVICE_ENV
+
+
+# --- the second hostile review ---------------------------------------------------------------
+
+def test_a_lost_race_drops_only_its_own_source_even_with_identical_text(box, tmp_path, monkeypatch):
+    plan, d = plan_at(tmp_path)
+    engine.dep_baseline(plan, d, box.world())
+    commit(box.repo, "claude/CLAUDE.core.md", "v2", "core v2")
+    (box.cdir / "settings.json").write_text('{"a": 1}')
+    real = engine._dep_snaps
+    devenv = os.path.realpath(box.repo)
+
+    def racing(sources):
+        snaps = real(sources)
+        with store.transaction(d) as doc:   # another pass records devenv's new version first
+            doc["deps"]["seen"][devenv] = snaps[devenv]
+        return snaps
+    monkeypatch.setattr(engine, "_dep_snaps", racing)
+    wake, _ = engine.dep_pass(plan, d, box.world())
+    assert len(wake) == 1 and "settings.json changed" in wake[0]
+
+
+def test_a_lost_race_does_not_repeat_an_unreadable_notice(box, tmp_path, monkeypatch):
+    plan, d = plan_at(tmp_path)
+    engine.dep_baseline(plan, d, box.world())
+    (box.cdir / "settings.json").unlink()
+    real = engine._dep_snaps
+    key = os.path.realpath(box.cdir / "settings.json")
+
+    def racing(sources):
+        snaps = real(sources)
+        with store.transaction(d) as doc:
+            doc["deps"]["unreadable"] = [key]
+        return snaps
+    monkeypatch.setattr(engine, "_dep_snaps", racing)
+    assert engine.dep_pass(plan, d, box.world()) == ([], [])
+    assert store.read(d)["deps"]["unreadable"] == [key]
