@@ -71,6 +71,11 @@ def watched(plan, doc: dict[str, Any], sts: dict[str, str]) -> dict[str, list[st
         rec = doc.get("items", {}).get(iid, {})
         refs = [ref(s.partition(":")[2]) for s in it.oracle if s.strip().startswith("pr:")]
         refs += list(rec.get("prs", [])) + [ref(s) for s in it.watch_prs]
+        # Reports filed before zamu collected `prs` still carry their URL in the last line
+        # and the evidence, so read those too rather than wait for the worker's next report.
+        refs += refs_in(rec.get("last_line", ""))
+        refs += [r for e in rec.get("evidence", []) if isinstance(e, dict)
+                 for r in refs_in(str(e.get("ref", "")))]
         for r in refs:
             if r and iid not in out.setdefault(r, []):
                 out[r].append(iid)

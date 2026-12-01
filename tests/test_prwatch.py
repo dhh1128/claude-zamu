@@ -455,3 +455,10 @@ def test_daily_by_default_with_one_quick_retry_after_a_failure(plan_dir, tmp_pat
     assert gh.calls == 3 and not [c for c in got["changes"] if "unreadable" in c]
     engine.pulse(plan, plan_dir, cfg, at(25))
     assert gh.calls == 3 and "retry_at" not in store.read(plan_dir)["pr_watch"]
+
+
+def test_prs_reported_before_the_upgrade_are_watched(plan_dir):
+    plan = load(plan_dir)
+    doc = {"items": {"a": {"state": "review", "last_line": f"PR {URL} head ea165d7",
+                           "evidence": [{"ref": "https://github.com/org/app/pull/5", "by": "w"}]}}}
+    assert sorted(prwatch.watched(plan, doc, {"a": "review"})) == ["org/app#5", "org/lib#360"]
