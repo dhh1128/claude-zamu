@@ -121,10 +121,3 @@ def describe(reading: dict[str, Any]) -> str:
         return f"could not look: {reason}"
     return reason or ("admitted" if reading.get("verdict") == "admit" else "not now")
 
-
-def current(reading: dict[str, Any] | None, now: dt.datetime) -> bool:
-    """A saved reading still standing: held, and its `until` (if any) not yet passed."""
-    if not held(reading):
-        return False
-    until = _parse_time(reading.get("until", "")) if reading else None
-    return until is None or now < until

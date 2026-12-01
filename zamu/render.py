@@ -32,10 +32,10 @@ def _ago(iso: str, now: dt.datetime) -> str:
 def admit_line(plan: Plan, doc: dict[str, Any], now: dt.datetime) -> str:
     """`held (<reason>)` while the plan's admit hook holds launches, else empty.
 
-    A hold whose `until` has passed is not shown: the hook is asked again at the next launch.
+    A hold stays shown after its `until` passes, until the hook itself answers otherwise.
     """
     reading = plan_admit.for_plan(plan.admit, doc.get("admit"))
-    if not plan.admit or not plan_admit.current(reading, now):
+    if not plan.admit or not plan_admit.held(reading):
         return ""
     return f"held ({_short(plan_admit.describe(reading), 120)})"
 

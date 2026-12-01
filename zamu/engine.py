@@ -889,7 +889,7 @@ def _record_launch_holds(plan: Plan, plan_dir: Path, doc: dict[str, Any], cfg: C
                              for e in plan.items[iid].engines))
     wanted.update((iid, "budget") for iid in budget_waiting(
         plan, doc, cfg, readings, ignore_admission=True))
-    if plan.admit and admit_mod.held(doc.get("admit")):
+    if plan.admit and admit_mod.held(admit_mod.for_plan(plan.admit, doc.get("admit"))):
         wanted.update((iid, "admit") for iid in ready)
     prior = {(iid, reason) for iid, reasons in doc.get("friction_holds", {}).items()
              for reason in reasons}

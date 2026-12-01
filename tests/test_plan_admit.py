@@ -505,3 +505,19 @@ def test_a_failed_pm_message_leaves_the_hold_news_owed(tmp_path):
     c.ok = True
     t = watch.tick(d, config.load(), base, oracles_due=False)
     assert any(x.startswith("admit: held") for x in t.changes)
+
+
+def test_an_expired_hold_stays_on_the_board_until_the_hook_clears_it(tmp_path):
+    plan = setup(tmp_path)
+    engine.plan_admit(plan, tmp_path, engine.World(now=lambda: T0, admit_run=hold(until=T0 + dt.timedelta(hours=1))))
+    later = T0 + dt.timedelta(hours=2)
+    assert render.admit_line(plan, store.read(tmp_path), later).startswith("held (")
+
+
+def test_a_previous_hooks_hold_does_not_count_as_friction(tmp_path):
+    plan = setup(tmp_path)
+    engine.plan_admit(plan, tmp_path, engine.World(now=lambda: T0, admit_run=hold()))
+    changed = parse('[plan]\nadmit = ["other-hook"]\n' + ITEM, tmp_path / "plan.toml")
+    with store.transaction(tmp_path) as doc:
+        engine._record_launch_holds(changed, tmp_path, doc, Config(), {}, T0)
+        assert "friction_holds" not in doc
