@@ -274,3 +274,138 @@ def test_wait_queued_by_the_pm_has_no_round_but_shows_on_the_board(tmp_path):
     assert engine.wait_rounds(plan, tmp_path, world(at(600))) == []
     assert render.summary(plan, store.read(tmp_path), Config(), at(600))["waits"] == [
         'a waiting 10h: "queued to land after x"']
+
+
+# --- review round 1 (glm) -----------------------------------------------------------------
+
+def test_waiting_worker_with_no_pane_gets_a_round_without_a_capture(tmp_path):
+    plan, _ = setup(tmp_path, rec={"waiting": "which cap?", "pane": ""})
+    with store.transaction(tmp_path) as doc:
+        doc["items"]["a"].pop("pane")
+    seen = []
+    w = world(at(31))
+    w.pane_capture = lambda p: seen.append(p) or CAPTURE
+    (block,) = engine.wait_rounds(plan, tmp_path, w)
+    assert seen == []
+    assert "pane: could not capture" in block
+
+
+def test_cli_pane_capture_without_a_pane_could_not_look(monkeypatch):
+    from zamu import cli
+    monkeypatch.setattr(cli.subprocess, "run", lambda *a, **k: pytest.fail("ran tmux"))
+    assert cli._pane_capture(None) is None
+    assert cli._pane_capture("") is None
+
+
+def test_digest_with_only_rounds_is_well_formed():
+    t = watch.Tick("p", rounds=["a: waiting 31m, \"x\""])
+    assert t.digest().startswith("zamu watch, plan p: Run `zamu board --plan p`.\nrounds:\n")
+    t = watch.Tick("p", changes=["b done"])
+    assert t.digest() == "zamu watch, plan p: b done. Run `zamu board --plan p`."
+
+
+@pytest.mark.parametrize("opener", ["\x1b[2m", "\x1b[2;3m", "\x1b[1;2m", "\x1b[0;2;37m"])
+def test_tail_drops_compound_faint_suggestion(opener):
+    capture = f"question?\n│ ❯ {opener}Try \x1b[3m\"how does x work?\"\x1b[23m\x1b[0m │\n"
+    assert pane.tail(capture) == ["question?"]
+
+
+def test_bold_and_normal_reset_are_not_mistaken_for_faint():
+    assert pane.tail("│ ❯ \x1b[22mtyped\x1b[0m │\n") == ["│ ❯ typed │"]
+    assert pane.tail("│ ❯ \x1b[12mtyped\x1b[0m │\n") == ["│ ❯ typed │"]
+
+
+def test_quiet_quote_from_an_escaped_capture_reaches_the_round_escape_free(tmp_path):
+    plan, _ = setup(tmp_path, rec=quiet_rec(2))
+    capture = "\x1b[1m● \x1b[38;5;2mShall I go ahead?\x1b[0m\n│ ❯ \x1b[2mTry it\x1b[0m │\n"
+    with store.transaction(tmp_path) as doc:
+        doc["items"]["a"].pop("pane_quote")
+        engine._quiet_panes(plan, doc, graph.states(plan, doc),
+                            engine.World(pane_activity=lambda _p: T0.timestamp(),
+                                         pane_capture=lambda _p: capture),
+                            Config(), at(31))
+    assert store.read(tmp_path)["items"]["a"]["pane_quote"] == "● Shall I go ahead?"
+    (block,) = engine.wait_rounds(plan, tmp_path, world(at(31), capture=capture))
+    assert "\x1b" not in block and '"● Shall I go ahead?"' in block and "Try" not in block
+
+
+def test_report_landing_mid_tick_is_not_answered_with_a_stale_round(tmp_path):
+    plan, _ = setup(tmp_path, rec={"waiting": "which cap?"})
+    w = world(at(31))
+
+    def capture(_p):  # the worker reports while the pane is being read, outside the lock
+        engine.report(plan, tmp_path, world(at(31)), "a", "running", "answered, going on")
+        return CAPTURE
+    w.pane_capture = capture
+    assert engine.wait_rounds(plan, tmp_path, w) == []
+    assert "round" not in store.read(tmp_path)["items"]["a"]
+    assert not [e for e in store.events(tmp_path) if e["what"] == "wait_round"]
+
+
+def test_backoff_continues_across_a_park(tmp_path):
+    plan, _ = setup(tmp_path, rec={"waiting": "which cap?"})
+    assert engine.wait_rounds(plan, tmp_path, world(at(30)))
+    calls: list = []
+    engine.park_due(plan, tmp_path, Config(park_after_minutes=30), park_world(at(30), calls))
+    assert engine.park_due(plan, tmp_path, Config(park_after_minutes=30),
+                           park_world(at(61), calls))
+    assert graph.states(plan, store.read(tmp_path))["a"] == "parked"
+    assert engine.wait_rounds(plan, tmp_path, world(at(80), capture=None)) == []
+    (block,) = engine.wait_rounds(plan, tmp_path, world(at(90), capture=None))
+    assert block.startswith("a: parked, waiting 90m")
+    assert store.read(tmp_path)["items"]["a"]["round"]["count"] == 2
+
+
+def test_two_due_workers_share_one_wake(tmp_path):
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    plan = parse("".join(f'[items.{i}]\ntitle="{i}"\nkind="build"\nrepo="{repo}"\noracle="manual"\n'
+                         for i in ("b", "c")), tmp_path / "plan.toml")
+    with store.transaction(tmp_path) as doc:
+        for i, line in (("b", "first question"), ("c", "second question")):
+            doc["items"][i] = {"state": "running", "worker": "live", "pane": f"%{i}",
+                               "waiting": line, "last_report": engine._iso(T0)}
+    blocks = engine.wait_rounds(plan, tmp_path, world(at(31)))
+    assert [b.split(":")[0] for b in blocks] == ["b", "c"]
+    t = watch.Tick("p", rounds=blocks)
+    assert t.digest().count("\n    | ") == 2 * len(pane.tail(CAPTURE))
+
+
+def test_watch_tick_carries_rounds_to_the_pm(tmp_path, monkeypatch):
+    from tests.test_watch import FakeCoord
+    monkeypatch.setenv("ZAMU_HOME", str(tmp_path / "home"))
+    d = tmp_path / "home" / "plans" / "p"
+    d.mkdir(parents=True)
+    (d / "plan.toml").write_text(f'[items.a]\ntitle="A"\nkind="build"\nrepo="{tmp_path}"\n'
+                                 'oracle="manual"\n')
+    with store.transaction(d) as doc:
+        doc["items"]["a"] = {"state": "running", "worker": "live", "pane": "%1",
+                             "waiting": "which cap?", "last_report": engine._iso(T0)}
+        doc["pm"] = {"repo": str(tmp_path), "target": "p-prj"}
+    coord = FakeCoord()
+    base = lambda: engine.World(coord=coord, now=lambda: at(31),
+                                pane_capture=lambda _p: CAPTURE,
+                                run=lambda argv: (0, "", ""))
+    t = watch.tick(d, Config(), base, oracles_due=False)
+    assert len(t.rounds) == 1 and t.rounds[0].startswith("a: waiting 31m")
+    (msg,) = coord.msgs
+    assert "\nrounds:\na: waiting 31m" in msg[2] and "Should the cap be 14d" in msg[2]
+    t = watch.tick(d, Config(), base, oracles_due=False)
+    assert t.rounds == [] and len(coord.msgs) == 1
+
+
+def test_friction_splits_wait_hours_across_the_week_boundary(tmp_path):
+    d = tmp_path / "plan"
+    d.mkdir()
+    monday = dt.datetime(2026, 11, 30, tzinfo=dt.timezone.utc)
+    rows = [
+        {"t": engine._iso(monday - dt.timedelta(hours=3)), "item": "a", "what": "report",
+         "state": "stuck"},
+        {"t": engine._iso(monday + dt.timedelta(hours=1)), "item": "a", "what": "report",
+         "state": "running"},
+    ]
+    (d / "events.jsonl").write_text("".join(json.dumps(r) + "\n" for r in rows))
+    out = friction.totals([d], at(0))
+    assert out["previous_week"]["wait_hours"] == 3.0
+    assert out["this_week"]["wait_hours"] == 1.0
+    assert out["previous_week"]["waited_items"] == out["this_week"]["waited_items"] == 1

@@ -129,6 +129,8 @@ def _pane_activity(pane: str) -> float | None:
 
 
 def _pane_capture(pane: str) -> str | None:
+    if not pane:
+        return None
     try:
         r = subprocess.run(["tmux", "capture-pane", "-p", "-e", "-t", pane], capture_output=True,
                            text=True, timeout=5)

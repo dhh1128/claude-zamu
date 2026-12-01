@@ -89,8 +89,8 @@ class Tick:
             parts.append("needs you: " + "; ".join(self.attention))
         if self.errors:
             parts.append("errors: " + "; ".join(self.errors))
-        text = (f"zamu watch, plan {self.plan}: " + ". ".join(parts)
-                + f". Run `zamu board --plan {self.plan}`.")
+        text = (f"zamu watch, plan {self.plan}: " + (". ".join(parts) + ". " if parts else "")
+                + f"Run `zamu board --plan {self.plan}`.")
         if self.rounds:
             text += ("\nrounds:\n" + "\n".join(self.rounds)
                      + "\nClear each from the plan's rules, pm.md or the brief, a peer, or an "

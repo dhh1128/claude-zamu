@@ -668,7 +668,9 @@ def wait_rounds(plan: Plan, plan_dir: Path, world: World) -> list[str]:
         elif w["minutes"] < threshold:
             continue
         if not w["parked"]:
-            capture = world.pane_capture(snap["items"][w["item"]]["pane"])
+            # An adopted or registered worker can report waiting with no pane on record.
+            pane = snap["items"][w["item"]].get("pane")
+            capture = world.pane_capture(pane) if pane else None
             w["tail"] = pane_mod.tail(capture) if capture is not None else None
         due[w["item"]] = w
     blocks = []

@@ -96,7 +96,9 @@ def _last_worker_line(lines: list[str], skip: set[int]) -> str | None:
     return None
 
 
-DIM_SPAN = re.compile(r"\x1b\[2m.*?(?:\x1b\[(?:0|22)?m|$)")
+# Faint can come alone (2) or compounded with other attributes (2;3, 1;2); it ends at a full
+# reset or a normal-intensity reset, not at any inner colour or italic code.
+DIM_SPAN = re.compile(r"\x1b\[(?:\d+;)*2(?:;\d+)*m.*?(?:\x1b\[(?:0|22)?m|$)")
 TAIL_LINES = 15
 
 
