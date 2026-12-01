@@ -2387,7 +2387,12 @@ def dep_pass(plan: Plan, plan_dir: Path, world: World) -> tuple[list[str], list[
                         live["changes"][key] = rec
                 was = set(live.get("unreadable", []))
                 drop |= (unread - set(dd.get("unreadable", []))) & was  # already said
-                live["unreadable"] = sorted((was | unread) - readable)
+                # Clear only what this pass saw go from unreadable to readable, so a stale scan
+                # cannot erase a notice a newer pass gave; and forget keys no longer in play
+                # (a repaired plugin record's `plugin:?`).
+                cleared = readable & set(dd.get("unreadable", []))
+                in_play = {s.key for s in sources} | set(live.get("base", {}))
+                live["unreadable"] = sorted(((was | unread) - cleared) & in_play)
                 wake = [ln for k, ln in wake_k if k not in drop]
                 quiet = [ln for k, ln in quiet_k if k not in drop]
         for line in wake + quiet:

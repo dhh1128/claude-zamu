@@ -467,3 +467,44 @@ def test_a_lost_race_does_not_repeat_an_unreadable_notice(box, tmp_path, monkeyp
     monkeypatch.setattr(engine, "_dep_snaps", racing)
     assert engine.dep_pass(plan, d, box.world()) == ([], [])
     assert store.read(d)["deps"]["unreadable"] == [key]
+
+
+# --- the third hostile review ----------------------------------------------------------------
+
+def test_a_repaired_plugin_record_clears_its_unreadable_notice(box, tmp_path):
+    plugins = box.cdir / "plugins"
+    plugins.mkdir()
+    rec = plugins / "installed_plugins.json"
+    rec.write_text("not json")
+    plan, d = plan_at(tmp_path)
+    engine.dep_baseline(plan, d, box.world())
+    (line,), _ = engine.dep_pass(plan, d, box.world())
+    assert "installed_plugins.json unreadable" in line
+    rec.write_text('{"plugins": {}}')
+    engine.dep_pass(plan, d, box.world())
+    assert engine.deps_line(store.read(d)) == ""
+
+
+def test_a_stale_readable_scan_keeps_a_newer_unreadable_notice(box, tmp_path, monkeypatch):
+    plan, d = plan_at(tmp_path)
+    engine.dep_baseline(plan, d, box.world())
+    key = os.path.realpath(box.cdir / "settings.json")
+    with store.transaction(d) as doc:
+        doc["deps"]["unreadable"] = [key]   # an earlier pass found it unreadable
+    real = engine.graph.states
+
+    def racing(plan_, doc_):
+        # Between this pass's read (settings.json readable again) and its write, a newer pass
+        # found it unreadable once more and said so.
+        with store.transaction(d) as doc:
+            doc["deps"]["unreadable"] = [key]
+            doc["deps"]["said_again"] = True
+        return real(plan_, doc_)
+    first = engine.dep_pass(plan, d, box.world())   # sees it readable: clears it
+    assert store.read(d)["deps"]["unreadable"] == []
+    with store.transaction(d) as doc:
+        doc["deps"]["unreadable"] = []
+    monkeypatch.setattr(engine.graph, "states", racing)
+    engine.dep_pass(plan, d, box.world())
+    assert store.read(d)["deps"]["unreadable"] == [key]
+    assert first == ([], [])
