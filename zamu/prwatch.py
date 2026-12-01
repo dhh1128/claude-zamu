@@ -341,11 +341,29 @@ def apply(doc: dict[str, Any], reads: dict[str, Any], now: dt.datetime, stale_da
         watch["retry_at"] = (now + RETRY_AFTER).isoformat()
     else:
         watch.pop("retry_at", None)
-    owed = [(r, iid, n["at"], n["line"])
-            for r, items in reads["owners"].items() for iid in items
+    return out, events, owed(doc, reads["owners"])
+
+
+def owed(doc: dict[str, Any], owners: dict[str, list[str]],
+         *, unrevived: bool = False) -> list[tuple[str, str, str, str]]:
+    """[(ref, item, news time, phrase)] a worker should act on and has not been told.
+
+    With `unrevived`: news not yet acted on (told or not) that has not already restarted that
+    item's worker. A tell proves delivery, not that a worker that then died did the work."""
+    prs = doc.get("prs", {})
+    return [(r, iid, n["at"], n["line"])
+            for r, items in owners.items() for iid in items
             for n in prs.get(r, {}).get("news", [])
-            if iid not in n.get("told", []) and pending(n, iid, doc)]
-    return out, events, owed
+            if pending(n, iid, doc)
+            and iid not in n.get("revived" if unrevived else "told", [])]
+
+
+def mark_revived(doc: dict[str, Any], entries: list[tuple[str, str, str, str]]) -> None:
+    """One restart per piece of news, so a worker that dies again does not loop."""
+    for r, iid, at, line in entries:
+        for n in doc.get("prs", {}).get(r, {}).get("news", []):
+            if n.get("at") == at and n.get("line") == line and iid not in n.get("revived", []):
+                n.setdefault("revived", []).append(iid)
 
 
 def mark_told(doc: dict[str, Any], told: list[tuple[str, str, str, str]]) -> None:

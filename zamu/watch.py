@@ -125,6 +125,21 @@ def tick(plan_dir: Path, cfg: config.Config, base_world: Callable[[], engine.Wor
                 pass
             except (config.ConfigError, engine.EngineError, LaunchError, OSError) as e:
                 t.errors.append(f"could not resume {iid}: {e}")
+        used, cap = engine.slots(plan, store.read(plan_dir), cfg)
+        free = max(cap - used, 0)
+        # Try every candidate until the free slots are used, so one that is always busy (its
+        # engine's budget, say) does not stand in front of the rest.
+        for iid, news in engine.revive_for_prs(plan, plan_dir).items():
+            if free <= 0:
+                break
+            try:
+                got = engine.revive(plan, plan_dir, cfg, w, iid, news)
+                free -= 1
+                t.launched.append(f"{iid} restarted for its PR (pane {got.get('pane', '?')})")
+            except engine.BusyError:
+                pass
+            except (config.ConfigError, engine.EngineError, LaunchError, OSError) as e:
+                t.errors.append(f"could not restart {iid} for its PR: {e}")
         for iid in engine.ready_to_fill(plan, plan_dir, cfg, w):
             try:
                 (ln,) = engine.prepare(plan, plan_dir, cfg, w, [iid])

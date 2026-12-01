@@ -57,7 +57,8 @@ class Launch:
     reasoning_effort: str = ""
 
 
-def worker_prompt(plan: Plan, it: Item, worktree: str, resume: bool, changed: str = "") -> str:
+def worker_prompt(plan: Plan, it: Item, worktree: str, resume: bool, changed: str = "",
+                  parked: bool = True) -> str:
     briefs = " then ".join(p for p in (plan.common_brief, it.brief) if p) or "(no brief given)"
     oracle = " AND ".join(it.oracle) if it.oracle else "none"
     rep = f"zamu report --plan {shlex.quote(plan.name)} {it.id}"
@@ -66,7 +67,8 @@ def worker_prompt(plan: Plan, it: Item, worktree: str, resume: bool, changed: st
                 f"'{it.id}'. Your previous session ended; check the worktree and branch state "
                 f"before continuing.")
         if changed:
-            head += f" Since you were parked, {changed}."
+            head += (f" Since you were parked, {changed}." if parked else
+                     f" Since your previous session ended, {changed}.")
     else:
         head = f"You are the worker session for zamu plan '{plan.name}', item '{it.id}': {it.title}."
     return (
@@ -159,7 +161,7 @@ def plan_launch(plan: Plan, it: Item, *, tmux_session: str, claude: Sequence[str
         elif model:
             raise LaunchError(f"engine {engine!r} has no known model flag; use claude or codex, "
                               "or put the model flag in its [engines] command.")
-    cmd.append(worker_prompt(plan, it, wt, resume, changed))
+    cmd.append(worker_prompt(plan, it, wt, resume, changed, parked))
     tmux = ["tmux", "new-window", "-d", "-P", "-F", "#{pane_id}"]
     if target:
         tmux += ["-t", target]

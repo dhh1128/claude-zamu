@@ -1238,6 +1238,7 @@ def prepare(plan: Plan, plan_dir: Path, cfg: Config, world: World, ids: list[str
                 raise EngineError(f"{iid}'s worker is {rec.get('worker', 'unchecked')}, not "
                                   "dead; relaunching would start a second worker. Run pulse.")
             session = rec["session"]
+            changed = unblocked
         else:
             if sts[iid] != "ready":
                 raise EngineError(f"{iid} is {sts[iid]}, not ready.")
@@ -1317,6 +1318,56 @@ def ready_to_resume(plan: Plan, plan_dir: Path, cfg: Config, world: World) -> li
     return out[:max(cap - used, 0)]
 
 
+def revive_for_prs(plan: Plan, plan_dir: Path) -> dict[str, list[tuple[str, str, str, str]]]:
+    """Items whose parked or dead worker is owed PR news it should act on: item -> the news.
+
+    Only under autolaunch (Daniel, 2026-11-30, Q-H8HG): the plan has already said the watcher
+    may start its workers, and a reviewer waiting on a worker is work that is ready. Each piece
+    of news restarts a given worker at most once.
+    """
+    if not plan.autolaunch:
+        return {}
+    doc = store.read(plan_dir)
+    sts = graph.states(plan, doc)
+    out: dict[str, list[tuple[str, str, str, str]]] = {}
+    for entry in prwatch.owed(doc, prwatch.watched(plan, doc, sts), unrevived=True):
+        iid = entry[1]
+        rec = doc.get("items", {}).get(iid, {})
+        if plan.items[iid].kind != "build":
+            continue
+        parked = sts[iid] == "parked" and rec.get("parked", {}).get("session")
+        dead = sts[iid] in graph.ACTIVE and rec.get("worker") == "dead" and rec.get("session")
+        if parked or dead:
+            out.setdefault(iid, []).append(entry)
+    return out
+
+
+def revive(plan: Plan, plan_dir: Path, cfg: Config, world: World, iid: str,
+           news: list[tuple[str, str, str, str]]) -> dict[str, str]:
+    """Resume a parked worker, or relaunch a dead one, because its PR needs it. Uses the same
+    slot, admission and budget checks as a fresh launch; BusyError means wait a tick."""
+    doc = store.read(plan_dir)
+    why = "the PR needs you: " + "; ".join(f"{r} {line}" for r, _i, _at, line in news)
+    parked = graph.states(plan, doc)[iid] == "parked"
+    try:
+        (ln,) = prepare(plan, plan_dir, cfg, world, [iid], relaunch=not parked, parked=parked,
+                        unblocked=why)
+        got = commit_launch(plan, plan_dir, cfg, world, ln, gated=True)
+    except BusyError:
+        raise  # no slot, a busy box or a thin budget: try again next tick
+    except (EngineError, ConfigError, launch_mod.LaunchError, OSError):
+        # One attempt per piece of news: a lasting failure is reported once, not every tick.
+        with store.transaction(plan_dir) as doc:
+            prwatch.mark_revived(doc, news)
+        raise
+    with store.transaction(plan_dir) as doc:
+        prwatch.mark_revived(doc, news)
+    with store.locked(plan_dir):
+        _event(plan_dir, world.now(), iid, "pr_revive", how="resumed" if parked else "relaunched",
+               why=why[:160])
+    return got
+
+
 def ready_to_fill(plan: Plan, plan_dir: Path, cfg: Config,
                   world: World | None = None, *, all_candidates: bool = False) -> list[str]:
     """Ready build items that fit the free slots. With an admission command, at most one, and
@@ -1355,7 +1406,7 @@ def ready_to_fill(plan: Plan, plan_dir: Path, cfg: Config,
 
 
 def commit_launch(plan: Plan, plan_dir: Path, cfg: Config, world: World,
-                  ln: launch_mod.Launch) -> dict[str, str]:
+                  ln: launch_mod.Launch, gated: bool = False) -> dict[str, str]:
     """Execute one launch and record it. The cap is re-checked under the lock."""
     now = world.now()
     from . import config
@@ -1368,19 +1419,27 @@ def commit_launch(plan: Plan, plan_dir: Path, cfg: Config, world: World,
         if ln.parked and (not was_parked or
                           doc["items"][ln.item].get("parked", {}).get("session") != ln.session):
             raise EngineError(f"{ln.item}'s parked conversation changed; prepare resume again.")
-        if (not ln.resume or was_parked) and used >= cap:
-            raise EngineError(f"{used} of {cap} workers are live; {ln.item} waits for a slot.")
+        cur = doc.get("items", {}).get(ln.item, {})
+        if gated and not was_parked and (cur.get("worker") != "dead"
+                                         or cur.get("session") != ln.session):
+            # Someone relaunched it between prepare and now; a second window would be two
+            # workers on one branch. Nothing to do, and nothing worth waking anyone for.
+            raise BusyError(f"{ln.item} is no longer a dead worker; not relaunching it.")
+        # `gated`: a relaunch the watcher chose by itself takes a slot and passes the same
+        # checks as a fresh launch; a PM's hand relaunch of a dead worker does not.
+        if (not ln.resume or was_parked or gated) and used >= cap:
+            raise (BusyError if gated else EngineError)(f"{used} of {cap} workers are live; {ln.item} waits for a slot.")
         engine = ln.engine if not ln.resume else (doc.get("items", {}).get(ln.item, {}).get("engine")
                                                   or ln.engine)
-        if not ln.resume or was_parked:
+        if not ln.resume or was_parked or gated:
             readings = _budget_readings(cfg, world, force=True, names=plan.items[ln.item].engines,
                                         locked=True)
             chosen, why = (budgets.choice((engine,), cfg, engine_load(plan, doc), readings)
-                           if was_parked else
+                           if was_parked or gated else
                            _choose(plan.items[ln.item], cfg, engine_load(plan, doc), readings))
             if chosen != engine:
                 raise BusyError(f"{ln.item} waits: engine choice changed ({why or chosen})")
-        if was_parked:
+        if was_parked or gated:
             ok, why = admit(cfg, world)
             if ok is False:
                 raise BusyError(f"the box is busy, so {ln.item} waits to resume: {why}")

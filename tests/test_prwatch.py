@@ -477,3 +477,147 @@ def test_a_newly_watched_pr_is_read_without_waiting_for_the_cadence(plan_dir, tm
     assert gh.calls == 1
     engine.pulse(plan, plan_dir, config.load(), world(gh, coord, T0 + dt.timedelta(minutes=10)))
     assert gh.calls == 1
+
+
+# --- restarting a worker for its PR, under autolaunch (Daniel, Q-H8HG) ----------------------
+
+def revivable(tmp_path, *, autolaunch=True, worker="dead", state="review", parked=False):
+    repo = tmp_path / "repo"
+    tree = repo / ".worktrees" / "a"
+    tree.mkdir(parents=True)
+    d = config.plans_dir() / f"rv{len(list(config.plans_dir().glob('rv*'))) if config.plans_dir().exists() else 0}"
+    d.mkdir(parents=True)
+    (d / "plan.toml").write_text(
+        f'[plan]\nautolaunch = {"true" if autolaunch else "false"}\n'
+        f'[items.a]\ntitle="A"\nkind="build"\nrepo="{repo}"\noracle="manual"\n')
+    plan = load_named(d, d.name)
+    rec = {"state": state, "engine": "claude", "session": "sid-1", "pane": "%5",
+           "worker": worker, "worktree": str(tree), "last_report": "2026-11-27T00:00:00+00:00",
+           "last_line": f"PR open: {URL}"}
+    if parked:
+        rec.update(state="parked", parked={"session": "sid-1", "asks": []})
+        rec.pop("worker")
+    with store.transaction(d) as doc:
+        doc["items"]["a"] = rec
+        doc["prs"] = {"org/lib#360": {"state": "OPEN", "items": ["a"], "news": [
+            {"at": "2026-11-28T12:00:00+00:00", "line": "akorzan requested changes", "act": True}]}}
+    return plan, d
+
+
+def load_named(d, name):
+    from zamu.plan import load as ld
+    return ld(d / "plan.toml", name=name)
+
+
+def launch_world(calls):
+    def run(argv):
+        calls.append(list(argv))
+        if argv[:2] == ["tmux", "new-window"]:
+            return 0, "%300\n", ""
+        return 0, "", ""
+    return engine.World(coord=FakeCoord(live=False), run=run, now=lambda: T0,
+                        pane_has_session=lambda p, s: False, pane_exists=lambda p: False)
+
+
+def test_a_dead_worker_is_relaunched_once_for_its_pr_under_autolaunch(tmp_path):
+    plan, d = revivable(tmp_path)
+    assert list(engine.revive_for_prs(plan, d)) == ["a"]
+    calls = []
+    engine.revive(plan, d, config.load(), launch_world(calls), "a",
+                  engine.revive_for_prs(plan, d)["a"])
+    cmd = [c for c in calls if c[:2] == ["tmux", "new-window"]][0]
+    assert "--resume" in " ".join(cmd) and "sid-1" in " ".join(cmd)
+    assert "Since your previous session ended, the PR needs you: org/lib#360 akorzan requested changes" in cmd[-1]
+    assert engine.revive_for_prs(plan, d) == {}  # never twice for the same news
+
+
+def test_a_parked_worker_is_resumed_for_its_pr(tmp_path):
+    plan, d = revivable(tmp_path, parked=True)
+    calls = []
+    engine.revive(plan, d, config.load(), launch_world(calls), "a",
+                  engine.revive_for_prs(plan, d)["a"])
+    cmd = [c for c in calls if c[:2] == ["tmux", "new-window"]][0]
+    assert "Since you were parked, the PR needs you" in cmd[-1]
+
+
+def test_no_restart_without_autolaunch_or_for_a_live_or_finished_worker(tmp_path):
+    plan, d = revivable(tmp_path / "1", autolaunch=False)
+    assert engine.revive_for_prs(plan, d) == {}
+    plan, d = revivable(tmp_path / "2", worker="live")
+    assert engine.revive_for_prs(plan, d) == {}
+
+
+def test_a_full_box_waits_and_the_news_stays_owed(tmp_path, monkeypatch):
+    monkeypatch.setenv("ZAMU_MAX_WORKERS", "1")
+    plan, d = revivable(tmp_path)
+    with store.transaction(d) as doc:  # another live worker holds the only slot
+        doc["items"]["b"] = {"state": "running", "worker": "live", "session": "s2", "engine": "claude"}
+    (d / "plan.toml").write_text((d / "plan.toml").read_text() +
+                                 f'[items.b]\ntitle="B"\nkind="build"\nrepo="{tmp_path / "repo"}"\n'
+                                 'oracle="manual"\ntopic="b"\n')
+    plan = load_named(d, d.name)
+    with pytest.raises(engine.BusyError):
+        engine.revive(plan, d, config.load(), launch_world([]), "a",
+                      engine.revive_for_prs(plan, d)["a"])
+    assert list(engine.revive_for_prs(plan, d)) == ["a"]
+
+
+def test_the_watcher_restarts_it_and_says_so(tmp_path):
+    from zamu import watch
+    plan, d = revivable(tmp_path)
+    calls = []
+    gh = GH(node())
+
+    def base():
+        w = launch_world(calls)
+        w.oracle_run = gh
+        return w
+    t = watch.tick(d, config.load(), base, oracles_due=True, notify=False)
+    assert [l.split(" (")[0] for l in t.launched] == ["a restarted for its PR"], (t.launched, t.errors)
+    t = watch.tick(d, config.load(), base, oracles_due=True, notify=False)
+    assert not t.launched
+
+
+def test_told_then_dead_is_still_restarted_and_a_concurrent_relaunch_is_not_doubled(tmp_path):
+    plan, d = revivable(tmp_path)
+    with store.transaction(d) as doc:
+        doc["prs"]["org/lib#360"]["news"][0]["told"] = ["a"]
+    news = engine.revive_for_prs(plan, d)["a"]
+    (ln,) = engine.prepare(plan, d, config.load(), launch_world([]), ["a"], relaunch=True,
+                           unblocked="x")
+    with store.transaction(d) as doc:  # the PM relaunched it by hand meanwhile
+        doc["items"]["a"]["worker"] = "starting"
+    calls = []
+    with pytest.raises(engine.BusyError):
+        engine.commit_launch(plan, d, config.load(), launch_world(calls), ln, gated=True)
+    assert not [c for c in calls if c[:2] == ["tmux", "new-window"]]
+    assert news
+
+
+def test_a_busy_candidate_does_not_block_the_next(tmp_path, monkeypatch):
+    from zamu import watch
+    plan, d = revivable(tmp_path)
+    (d / "plan.toml").write_text((d / "plan.toml").read_text() +
+                                 f'[items.b]\ntitle="B"\nkind="build"\nrepo="{tmp_path / "repo"}"\n'
+                                 'oracle="manual"\ntopic="b"\n')
+    (tmp_path / "repo" / ".worktrees" / "b").mkdir()
+    with store.transaction(d) as doc:
+        doc["items"]["b"] = dict(doc["items"]["a"], session="sid-2",
+                                 worktree=str(tmp_path / "repo" / ".worktrees" / "b"))
+        doc["prs"]["org/lib#360"]["items"] = ["a", "b"]
+    real = engine.revive
+
+    def revive(plan, plan_dir, cfg, world, iid, news):
+        if iid == "a":
+            raise engine.BusyError("codex budget thin")
+        return real(plan, plan_dir, cfg, world, iid, news)
+    monkeypatch.setattr(engine, "revive", revive)
+    monkeypatch.setenv("ZAMU_MAX_WORKERS", "1")
+    gh = GH(node())
+
+    def base():
+        w = launch_world([])
+        w.oracle_run = gh
+        return w
+    t = watch.tick(d, config.load(), base, oracles_due=True, notify=False)
+    assert [l.split(" (")[0] for l in t.launched] == ["b restarted for its PR"], (t.launched, t.errors)
