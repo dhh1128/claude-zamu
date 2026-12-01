@@ -96,9 +96,42 @@ def _last_worker_line(lines: list[str], skip: set[int]) -> str | None:
     return None
 
 
-# Faint can come alone (2) or compounded with other attributes (2;3, 1;2); it ends at a full
-# reset or a normal-intensity reset, not at any inner colour or italic code.
-DIM_SPAN = re.compile(r"\x1b\[(?:\d+;)*2(?:;\d+)*m.*?(?:\x1b\[(?:0|22)?m|$)")
+SGR = re.compile(r"\x1b\[([0-9;:]*)m")
+
+
+def _faint_after(params: str, faint: bool) -> bool:
+    """Whether text after this SGR sequence is faint, reading its parameters in order.
+
+    Only a standalone 2 sets faint. A 2 inside an extended colour (38;5;2, 38;2;R;G;B, and
+    the same after 48 or 58) is a colour argument, and 0, 22 or an empty sequence reset.
+    """
+    ps = [p for p in params.replace(":", ";").split(";")] if params else [""]
+    i = 0
+    while i < len(ps):
+        p = ps[i]
+        if p in ("", "0", "22"):
+            faint = False
+        elif p == "2":
+            faint = True
+        elif p in ("38", "48", "58"):
+            i += {"5": 2, "2": 4}.get(ps[i + 1] if i + 1 < len(ps) else "", 0)
+        i += 1
+    return faint
+
+
+def _drop_faint(raw: str) -> str:
+    out, faint, pos = [], False, 0
+    for m in SGR.finditer(raw):
+        if not faint:
+            out.append(raw[pos:m.start()])
+        out.append(m.group(0))
+        faint = _faint_after(m.group(1), faint)
+        pos = m.end()
+    if not faint:
+        out.append(raw[pos:])
+    return "".join(out)
+
+
 TAIL_LINES = 15
 
 
@@ -115,7 +148,7 @@ def tail(capture: str, n: int = TAIL_LINES) -> list[str]:
     for raw in capture.splitlines():
         bare = ANSI.sub("", raw).strip().strip(BOX + " ")
         if bare.startswith(("❯", "›")):
-            raw = DIM_SPAN.sub("", raw)
+            raw = _drop_faint(raw)
             if not ANSI.sub("", raw).strip().strip(BOX + " ")[1:].strip():
                 continue
         line = ANSI.sub("", raw).rstrip()

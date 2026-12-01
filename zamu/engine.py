@@ -316,6 +316,7 @@ def park_due(plan: Plan, plan_dir: Path, cfg: Config, world: World) -> list[str]
                              "last_line": rec.get("last_line", ""), "dirty": dirty,
                              "session": session, "engine": rec.get("engine", "claude"),
                              "worktree": rec["worktree"], "tail": tail,
+                             "quote": rec.get("pane_quote", ""),
                              "wait_since": wait_since}
             wid = rec.get("wid")
             if wid in doc.get("workers", {}):
@@ -617,7 +618,8 @@ def waits(plan: Plan, doc: dict[str, Any], now: dt.datetime) -> list[dict[str, A
             kind = flag or "quiet"
             since = (_parse(info.get("wait_since", "")) or _parse(rec.get("last_report", ""))
                      or _parse(info.get("at", "")))
-            line = rec.get(flag) if flag else info.get("reason", "")
+            line = (rec.get(flag) if flag else
+                    info.get("quote") or rec.get("pane_quote") or info.get("reason", ""))
         elif st in graph.ACTIVE and flag:
             kind, since, line = flag, _parse(rec.get("last_report", "")), rec[flag]
         elif st == "running" and rec.get("pane") and rec.get("worker") != "dead":

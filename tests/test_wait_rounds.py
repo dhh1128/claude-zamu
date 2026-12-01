@@ -409,3 +409,30 @@ def test_friction_splits_wait_hours_across_the_week_boundary(tmp_path):
     assert out["previous_week"]["wait_hours"] == 3.0
     assert out["this_week"]["wait_hours"] == 1.0
     assert out["previous_week"]["waited_items"] == out["this_week"]["waited_items"] == 1
+
+
+# --- review round 2 (ds) ------------------------------------------------------------------
+
+def test_parked_quiet_worker_shows_its_pane_quote_not_the_park_reason(tmp_path):
+    plan, _ = setup(tmp_path, rec={"pane_quote": "Shall I go ahead?"})
+    calls: list = []
+    engine.park_due(plan, tmp_path, Config(park_after_minutes=30), park_world(T0, calls))
+    assert engine.park_due(plan, tmp_path, Config(park_after_minutes=30),
+                           park_world(at(31), calls))
+    with store.transaction(tmp_path) as doc:
+        doc["items"]["a"].pop("pane_quote", None)  # only the parked record keeps it now
+    (block,) = engine.wait_rounds(plan, tmp_path, world(at(33), capture=None))
+    assert block.splitlines()[0].startswith('a: parked, quiet 33m, "Shall I go ahead?"')
+    assert render.summary(plan, store.read(tmp_path), Config(), at(33))["waits"] == [
+        'a parked, quiet 33m: "Shall I go ahead?"']
+
+
+@pytest.mark.parametrize("colour", ["\x1b[38;5;2m", "\x1b[38;2;2;2;2m", "\x1b[48;5;2m",
+                                    "\x1b[1;38;5;2m", "\x1b[38:5:2m"])
+def test_colour_arguments_of_two_are_not_faint(colour):
+    assert pane.tail(f"│ ❯ {colour}typed words\x1b[0m │\n") == ["│ ❯ typed words │"]
+
+
+def test_faint_after_a_colour_in_one_sequence_is_still_faint():
+    assert pane.tail("ok\n│ ❯ \x1b[38;5;8;2mTry this\x1b[0m │\n") == ["ok"]
+    assert pane.tail("│ ❯ typed \x1b[2mTry this\x1b[22m more │\n") == ["│ ❯ typed  more │"]
