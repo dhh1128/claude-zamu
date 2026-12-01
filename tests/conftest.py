@@ -24,6 +24,9 @@ def _isolated_home(tmp_path, monkeypatch):
     config.write_text("")
     monkeypatch.setenv("ZAMU_CONFIG", str(config))
     monkeypatch.setenv("ZAMU_ADDENDUM", str(tmp_path / "addendum.md"))
+    # Tool-drift discovery reads the account's config directory and CLIs on PATH; never the real ones.
+    monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(tmp_path / "claude-config"))
+    monkeypatch.setenv("ZAMU_DEP_CLIS", "")
     monkeypatch.delenv("ZAMU_PLAN", raising=False)
     monkeypatch.delenv("ZAMU_MAX_WORKERS", raising=False)
     for n in ("HOME", "CONFIG", "ADDENDUM", "PLAN", "MAX_WORKERS", "USER"):

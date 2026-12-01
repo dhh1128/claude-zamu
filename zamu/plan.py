@@ -114,6 +114,9 @@ class Plan:
     #: restarts: exit 0 admits, 75 holds, anything else could not look and holds too.
     admit: tuple[str, ...] = ()
     admit_timeout: float = 30.0
+    #: Paths of tools the plan depends on beyond the account's skills, hooks, CLAUDE.md chain,
+    #: settings, plugins and CLIs, which are found without being named.
+    depends_on_tools: tuple[str, ...] = ()
 
     def dependents(self, item_id: str) -> list[str]:
         return [i.id for i in self.items.values() if item_id in i.depends_on]
@@ -310,7 +313,9 @@ def parse(text: str, path: Path, name: str | None = None) -> Plan:
                 rules=_path(rules, base) if rules else str(base / "rules.md"),
                 owns=tuple(_path(o, base) for o in _strs(meta.get("owns"), f"{path} [plan]", "owns")),
                 pins=pins, watch_prs=_prs(meta.get("watch_prs"), f"{path} [plan]"),
-                admit=admit, admit_timeout=admit_timeout)
+                admit=admit, admit_timeout=admit_timeout,
+                depends_on_tools=tuple(_path(t, base) for t in _strs(
+                    meta.get("depends_on_tools"), f"{path} [plan]", "depends_on_tools")))
     validate(plan)
     return plan
 

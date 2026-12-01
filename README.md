@@ -96,6 +96,15 @@ watch_prs = ["https://github.com/org/lib/pull/88"]
 
 A review or comment from anyone but zamu's own gh account and bots, CI turning red (or green again), the head moving to someone else's commit, a merge, a close, a draft toggle, a conflict with the base, and a week without activity are each reported once to the PM through the watcher. Those a worker should act on (reviews, comments, red CI, a conflict, a close, someone else's push) also stay on the board until the item's worker reports again or the PM runs `zamu prs --ack`, and go to the worker through `zamu tell` when it is live; a tell that fails is tried again next pass. On a plan with `autolaunch = true`, a parked worker owed such news is resumed and a dead one relaunched into its conversation, once per piece of news, through the same slot, admission and budget checks as any launch. The watcher reads them once a day by default (`pr_watch_minutes`) with one GraphQL query per repo. A PR that cannot be read is read again half an hour later, and reported once as unreadable if that fails too.
 
+A PM can run for weeks, so zamu notices when the tools it depends on change under it. It follows the symlinks in the account's `skills/` and `hooks/`, the `@` imports of its `CLAUDE.md`, its `settings.json`, its installed plugins and the CLIs on PATH (`zamu`, `pr-merge`, `session-coord`, `tagged`, `budget`, `continue-handoff`, `panel`, `tick`; `ZAMU_DEP_CLIS` replaces the list) to the checkouts behind them. A plan adds paths of its own:
+
+```toml
+[plan]
+depends_on_tools = ["~/code/me/prompts/chat-voice/chat-voice.md"]
+```
+
+`attach` and `pm start|restart --go` record each source's HEAD commit, or a content hash for a file outside git. On the oracle cadence the watcher compares the local checkouts (it never fetches) and reports each new version once, classified per changed path: `cli` needs nothing, `skill:<name>` means read the current SKILL.md it names (re-invoking a skill does not reload it), and `session` (CLAUDE.md, hooks, settings) means a `continue-handoff` at the next quiet point. A change only to CLIs is logged without waking the PM. The board shows `tools: 2 changed since PM start (session: CLAUDE.core.md; skill: merge-pr)` until `zamu pm rebaseline <plan>`. A live worker is told once when a skill its current step uses changed: zamu's own always, merge-pr and land while it is in review.
+
 Oracles are `pr:owner/repo#N` (merged), `cmd:<shell>` (exits 0), `file:<path>` (exists), or `manual` (closed with `zamu mark`). A list means all must hold. Cycles, dangling dependencies and malformed oracles are refused when the plan loads.
 
 ## Commands
@@ -129,6 +138,7 @@ zamu pm start <plan> --tmux-session <session>       preview a fresh PM window
 zamu pm start <plan> --tmux-session <session> --go  start it
 zamu pm restart <plan>       preview replacement of a dead PM
 zamu pm restart <plan> --go  start the replacement
+zamu pm rebaseline <plan>    take the current tool versions as what the PM runs on
 zamu reap [--go]            list leftover processes; kill those no live worker owns
 zamu watch [--plan] [--exit-on-news]   pulse, autolaunch, wake PMs only with news
 zamu service install|status|uninstall  run the watcher as a systemd user service
