@@ -435,7 +435,8 @@ def pulse(plan: Plan, plan_dir: Path, cfg: Config, world: World,
             pin_values[name] = None
 
     pr_reads = None
-    if oracles_due and prwatch.due(snap, cfg.pr_watch_minutes, now):
+    if oracles_due and (prwatch.due(snap, cfg.pr_watch_minutes, now)
+                        or prwatch.unread(plan, snap, sts)):
         pr_reads = prwatch.read_all(plan, snap, sts, world.oracle_run, str(plan_dir))
 
     idle_proofs = _idle_worker_proofs(plan, snap, world, now)

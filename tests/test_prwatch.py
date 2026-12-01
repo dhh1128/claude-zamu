@@ -462,3 +462,18 @@ def test_prs_reported_before_the_upgrade_are_watched(plan_dir):
     doc = {"items": {"a": {"state": "review", "last_line": f"PR {URL} head ea165d7",
                            "evidence": [{"ref": "https://github.com/org/app/pull/5", "by": "w"}]}}}
     assert sorted(prwatch.watched(plan, doc, {"a": "review"})) == ["org/app#5", "org/lib#360"]
+
+
+def test_a_newly_watched_pr_is_read_without_waiting_for_the_cadence(plan_dir, tmp_path):
+    (tmp_path / "config.toml").write_text("")
+    coord = FakeCoord()
+    gh = GH(node())
+    plan = load(plan_dir)
+    engine.pulse(plan, plan_dir, config.load(), world(gh, coord, T0))
+    assert gh.calls == 0  # nothing watched yet, but the pass is logged
+    with store.transaction(plan_dir) as doc:
+        doc["items"]["a"] = {"state": "review", "last_line": f"PR {URL}"}
+    engine.pulse(plan, plan_dir, config.load(), world(gh, coord, T0 + dt.timedelta(minutes=5)))
+    assert gh.calls == 1
+    engine.pulse(plan, plan_dir, config.load(), world(gh, coord, T0 + dt.timedelta(minutes=10)))
+    assert gh.calls == 1

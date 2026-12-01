@@ -249,6 +249,12 @@ def due(doc: dict[str, Any], minutes: float, now: dt.datetime) -> bool:
             or (retry is not None and now >= retry))
 
 
+def unread(plan, doc: dict[str, Any], sts: dict[str, str]) -> bool:
+    """A newly watched PR is read at the next oracle pass, not a whole cadence later."""
+    prs = doc.get("prs", {})
+    return any(r not in prs for r in watched(plan, doc, sts))
+
+
 def read_all(plan, doc: dict[str, Any], sts: dict[str, str], run: oracles.Runner,
              cwd: str) -> dict[str, Any]:
     """Outside the plan lock: one query per repo. Returns what `apply` needs."""
