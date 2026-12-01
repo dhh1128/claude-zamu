@@ -16,11 +16,11 @@ What counts as a change, relative to the last snapshot stored in `state.json`:
 - merged, closed unmerged, draft toggled, mergeable turning to conflicting;
 - no activity for `pr_stale_days`, once per quiet spell.
 
-Cost: one GraphQL call per repo per pass, at most every `pr_watch_minutes`. The pass hangs off
+Cost: one GraphQL call per repo per pass, once a day by default (`pr_watch_minutes`). The pass hangs off
 `pulse`, so the existing watcher schedules it and there is no second loop.
 
-A PR that cannot be read is reported once, after two consecutive failed passes, so a single
-network blip is not news, and then not again until it has been read successfully.
+A PR that cannot be read is read again 30 minutes later and reported once if that fails too,
+so a single network blip is not news, and then not again until it has been read successfully.
 """
 
 from __future__ import annotations
@@ -35,12 +35,14 @@ from . import oracles
 
 PR_IN_TEXT = re.compile(r"https://github\.com/([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)/pull/(\d+)")
 FAIL_THRESHOLD = 2
+#: After a first failed read, look again this soon rather than a whole cadence later.
+RETRY_AFTER = dt.timedelta(minutes=30)
 BOT_LOGINS = {"copilot-pull-request-reviewer", "copilot", "github-actions"}
 
 FIELDS = """state isDraft mergeable updatedAt
  commits(last:1){nodes{commit{oid author{user{login}} statusCheckRollup{state}}}}
- reviews(last:25){nodes{id state submittedAt author{login __typename} comments{totalCount}}}
- comments(last:25){nodes{id createdAt author{login __typename}}}"""
+ reviews(last:50){nodes{id state submittedAt author{login __typename} comments{totalCount}}}
+ comments(last:50){nodes{id createdAt author{login __typename}}}"""
 
 
 def ref(spec: str) -> str | None:
@@ -235,8 +237,11 @@ FIRST_SIGHT_LOOKBACK = dt.timedelta(hours=24)
 
 
 def due(doc: dict[str, Any], minutes: float, now: dt.datetime) -> bool:
-    last = _parse(doc.get("pr_watch", {}).get("last_pass"))
-    return last is None or now - last >= dt.timedelta(minutes=minutes)
+    watch = doc.get("pr_watch", {})
+    last = _parse(watch.get("last_pass", ""))
+    retry = _parse(watch.get("retry_at", ""))
+    return (last is None or now - last >= dt.timedelta(minutes=minutes)
+            or (retry is not None and now >= retry))
 
 
 def read_all(plan, doc: dict[str, Any], sts: dict[str, str], run: oracles.Runner,
@@ -318,7 +323,13 @@ def apply(doc: dict[str, Any], reads: dict[str, Any], now: dt.datetime, stale_da
         prs[r] = rec
     for r in [r for r, rec in prs.items() if rec.get("items") and r not in reads["owners"]]:
         del prs[r]  # its items finished; a plan-level record stays, to remember it closed
-    doc.setdefault("pr_watch", {})["last_pass"] = iso
+    watch = doc.setdefault("pr_watch", {})
+    watch["last_pass"] = iso
+    # One quick second look confirms a failure without waiting a full day; a blip clears there.
+    if any(rec.get("fails") == 1 for r, rec in prs.items() if r in reads["results"]):
+        watch["retry_at"] = (now + RETRY_AFTER).isoformat()
+    else:
+        watch.pop("retry_at", None)
     owed = [(r, iid, n["at"], n["line"])
             for r, items in reads["owners"].items() for iid in items
             for n in prs.get(r, {}).get("news", [])

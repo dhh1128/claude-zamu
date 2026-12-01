@@ -23,7 +23,7 @@ for their own machine; nothing here defaults to it.
     idle_minutes = 30        # a leftover process whose CPU has not moved this long is "idle"
     pane_quiet_minutes = 30  # a running worker's pane unchanged this long may be at a prompt
     park_after_minutes = 30  # idle blocked worker gives back its window and slot
-    pr_watch_minutes = 30    # how often watched PRs are read for reviews, CI and merges
+    pr_watch_minutes = 1440  # how often watched PRs are read for reviews, CI and merges
     pr_stale_days = 7        # an open watched PR quiet this long is said to be stale, once
     pr_tell_workers = true   # tell a live worker when its PR needs it to act
 
@@ -92,7 +92,7 @@ class Config:
     pane_quiet_minutes: float = 30.0 # a running worker's pane unchanged this long: at a prompt?
     park_after_minutes: float = 30.0 # idle and blocked worker gives back its window and slot
     #: How often watched pull requests are read for reviews, CI, merges and conflicts.
-    pr_watch_minutes: float = 30.0
+    pr_watch_minutes: float = 1440.0
     #: An open watched PR with no activity this long is said to be stale, once per quiet spell.
     pr_stale_days: float = 7.0
     #: Tell a live worker directly when its PR gets something it should act on.

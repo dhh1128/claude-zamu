@@ -172,6 +172,8 @@ class GH:
 
 @pytest.fixture
 def plan_dir(tmp_path):
+    # These tests step in hours; the daily default has its own test below.
+    (tmp_path / "config.toml").write_text("pr_watch_minutes = 30\n")
     d = config.plans_dir() / "p"
     d.mkdir(parents=True)
     (d / "plan.toml").write_text('[items.a]\ntitle="A"\nkind="build"\nrepo="/r"\noracle="manual"\n')
@@ -431,3 +433,25 @@ def test_finished_items_prs_are_forgotten_and_owed_news_outlives_the_cap(plan_di
     engine.mark(plan, plan_dir, world(gh, coord, T0), "a", "done", "landed")
     engine.pulse(plan, plan_dir, config.load(), world(gh, coord, T0 + dt.timedelta(hours=1)))
     assert "org/lib#360" not in store.read(plan_dir)["prs"]
+
+
+def test_daily_by_default_with_one_quick_retry_after_a_failure(plan_dir, tmp_path):
+    (tmp_path / "config.toml").write_text("")
+    coord = FakeCoord()
+    gh = GH(node())
+    plan = reviewing(plan_dir, coord, gh)
+    cfg = config.load()
+    assert cfg.pr_watch_minutes == 1440
+    at = lambda h, m=0: world(gh, coord, T0 + dt.timedelta(hours=h, minutes=m))
+    engine.pulse(plan, plan_dir, cfg, at(0))
+    engine.pulse(plan, plan_dir, cfg, at(12))
+    assert gh.calls == 1
+    gh.fail = True
+    engine.pulse(plan, plan_dir, cfg, at(24))
+    engine.pulse(plan, plan_dir, cfg, at(24, 10))
+    assert gh.calls == 2
+    gh.fail = False
+    got = engine.pulse(plan, plan_dir, cfg, at(24, 31))
+    assert gh.calls == 3 and not [c for c in got["changes"] if "unreadable" in c]
+    engine.pulse(plan, plan_dir, cfg, at(25))
+    assert gh.calls == 3 and "retry_at" not in store.read(plan_dir)["pr_watch"]

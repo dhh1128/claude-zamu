@@ -94,7 +94,7 @@ watch_prs = ["org/upstream#5"]
 watch_prs = ["https://github.com/org/lib/pull/88"]
 ```
 
-A review or comment from anyone but zamu's own gh account and bots, CI turning red (or green again), the head moving to someone else's commit, a merge, a close, a draft toggle, a conflict with the base, and a week without activity are each reported once to the PM through the watcher. Those a worker should act on (reviews, comments, red CI, a conflict, a close, someone else's push) also stay on the board until the item's worker reports again or the PM runs `zamu prs --ack`, and go to the worker through `zamu tell` when it is live; a tell that fails is tried again next pass. The watcher reads them every `pr_watch_minutes` with one GraphQL query per repo. A PR that cannot be read twice running is reported once as unreadable.
+A review or comment from anyone but zamu's own gh account and bots, CI turning red (or green again), the head moving to someone else's commit, a merge, a close, a draft toggle, a conflict with the base, and a week without activity are each reported once to the PM through the watcher. Those a worker should act on (reviews, comments, red CI, a conflict, a close, someone else's push) also stay on the board until the item's worker reports again or the PM runs `zamu prs --ack`, and go to the worker through `zamu tell` when it is live; a tell that fails is tried again next pass. The watcher reads them once a day by default (`pr_watch_minutes`) with one GraphQL query per repo. A PR that cannot be read is read again half an hour later, and reported once as unreadable if that fails too.
 
 Oracles are `pr:owner/repo#N` (merged), `cmd:<shell>` (exits 0), `file:<path>` (exists), or `manual` (closed with `zamu mark`). A list means all must hold. Cycles, dangling dependencies and malformed oracles are refused when the plan loads.
 
@@ -161,7 +161,7 @@ launch_grace_minutes = 3
 tmux_session = ""          # default: the session zamu is run from
 claude = ["claude"]        # the command that starts a worker, with any flags it needs
 escalate = "session-coord" # or "none"
-pr_watch_minutes = 30      # how often watched PRs are read
+pr_watch_minutes = 1440    # how often watched PRs are read (daily)
 pr_stale_days = 7          # an open watched PR this quiet is said to be stale, once
 pr_tell_workers = true     # tell a live worker when its PR needs it to act
 
