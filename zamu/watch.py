@@ -192,16 +192,25 @@ def finish_tick(t: Tick, plan, plan_dir: Path, cfg: config.Config,
         if busy and (last is None or now - last >= BUSY_REPEAT):
             t.attention.append(busy)
             watch_state["busy_notified_at"] = engine._iso(now)
-        _admit_transition(t, plan, doc, watch_state)
+        admit_told_before = watch_state.get("admit_told")
+        _admit_transition(t, plan, doc, watch_state, now)
         doc["watch"]["last_tick"] = engine._iso(now)
         pm = dict(doc.get("pm", {}))
     if notify and t.news and pm.get("repo") and pm.get("target") and pm.get("status") != "dead":
         ok, why = w.coord.msg(pm["repo"], pm["target"], t.digest())
         if not ok:
             t.errors.append(f"could not message the PM: {why}")
+            # Unsaid, so still owed: the next tick says the admit transition again.
+            with store.transaction(plan_dir) as doc:
+                ws = doc.setdefault("watch", {})
+                if admit_told_before is None:
+                    ws.pop("admit_told", None)
+                else:
+                    ws["admit_told"] = admit_told_before
 
 
-def _admit_transition(t: Tick, plan, doc: dict[str, Any], watch_state: dict[str, Any]) -> None:
+def _admit_transition(t: Tick, plan, doc: dict[str, Any], watch_state: dict[str, Any],
+                      now: dt.datetime) -> None:
     """Tell the PM once when the plan's admit hook begins to hold, and once when it stops.
 
     Whichever command took the reading (this tick, `zamu launch --go`, `zamu admit`), the
@@ -212,7 +221,9 @@ def _admit_transition(t: Tick, plan, doc: dict[str, Any], watch_state: dict[str,
     if not plan.admit or not reading:
         watch_state.pop("admit_told", None)
         return
-    now_held = plan_admit.held(reading)
+    # A hold whose `until` has passed has ended as far as anyone can say; if the hook still
+    # holds when next asked, that is a new hold and is said again.
+    now_held = plan_admit.current(reading, now)
     told = watch_state.get("admit_told") == "held"
     if now_held and not told:
         t.changes.append(f"admit: held ({plan_admit.describe(reading)})")

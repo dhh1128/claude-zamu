@@ -86,7 +86,7 @@ def probe(argv: tuple[str, ...], plan_name: str, plan_dir: Path, timeout: float,
             return reading("unknown", f"admit hook output is not a JSON object with a string "
                                       f"reason: {out.strip()[:120]}")
     until = None
-    if data.get("until") is not None:
+    if "until" in data:
         until = _parse_time(data["until"]) if isinstance(data["until"], str) else None
         if until is None:
             return reading("unknown", f"admit hook until {data['until']!r} is not an ISO time "

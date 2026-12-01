@@ -355,12 +355,9 @@ def cmd_launch(args) -> int:
     if plan.admit:
         # A dry run asks too, and says what it heard, but still prints the commands: a dry run
         # that refuses hides the very launch it was asked to show (field note 2026-10-13).
-        if override:
-            gate = f", admit overridden ({override})"
-        else:
-            r = engine.plan_admit(plan, d, w)
-            gate = (f", admit held ({plan_admit.describe(r)})" if plan_admit.held(r)
-                    else ", admit yes")
+        r = engine.plan_admit(plan, d, w)
+        gate = (f", admit held ({plan_admit.describe(r)})" if plan_admit.held(r)
+                else ", admit yes") + (f", overridden ({override})" if override else "")
     for ln in launches:
         print(f"# {ln.item}: worktree {ln.worktree}, session {ln.session}"
               + (" (resume)" if ln.resume else "")

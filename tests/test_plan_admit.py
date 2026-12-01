@@ -379,3 +379,90 @@ def test_portfolio_shows_a_held_plan(tmp_path, monkeypatch):
     (row,) = [p for p in data["plans"] if p["name"] == "p"]
     assert row["admit"] == "held (work hours until 18:00 MST)"
     assert "admit: held (work hours until 18:00 MST)" in portfolio.board(data)
+
+
+# --- review round 1 ----------------------------------------------------------------------------
+
+def test_a_saved_until_does_not_outlive_a_change_to_the_hook(tmp_path):
+    plan = setup(tmp_path)
+    engine.plan_admit(plan, tmp_path, engine.World(
+        now=lambda: T0, admit_run=Probe(0, json.dumps({"until": (T0 + dt.timedelta(hours=6)).isoformat()}))))
+    changed = parse('[plan]\nadmit = ["other-hook"]\n' + ITEM, tmp_path / "plan.toml")
+    probe = hold()
+    got = engine.plan_admit(changed, tmp_path, engine.World(now=lambda: T0, admit_run=probe))
+    assert len(probe.calls) == 1 and got["verdict"] == "held"
+
+
+def test_a_null_until_is_could_not_look(tmp_path):
+    plan = setup(tmp_path)
+    got = engine.plan_admit(plan, tmp_path, engine.World(
+        now=lambda: T0, admit_run=Probe(0, '{"until": null}')))
+    assert got["verdict"] == "unknown"
+
+
+def test_whitespace_output_is_no_output(tmp_path):
+    plan = setup(tmp_path)
+    got = engine.plan_admit(plan, tmp_path, engine.World(now=lambda: T0, admit_run=Probe(0, "\n")))
+    assert got["verdict"] == "admit"
+
+
+@pytest.mark.parametrize("bad", ["inf", "nan"])
+def test_check_rejects_a_non_finite_timeout(tmp_path, bad):
+    with pytest.raises(PlanError, match="admit_timeout_seconds"):
+        parse(ADMIT + f"admit_timeout_seconds = {bad}\n" + ITEM, tmp_path / "plan.toml")
+
+
+def test_a_dry_run_with_an_override_still_asks_and_says_both(tmp_path, monkeypatch, capsys):
+    probe = hold()
+    cli_plan(tmp_path, monkeypatch, probe)
+    assert cli.main(["launch", "--plan", "p", "a", "--admit-override", "Daniel said go"]) == 0
+    out = capsys.readouterr().out
+    assert len(probe.calls) == 1
+    assert "admit held (work hours until 18:00 MST), overridden (Daniel said go)" in out
+
+
+def test_an_expired_hold_reports_its_end_without_a_probe(tmp_path):
+    d = tw._setup(tmp_path, items=1)
+    admit_plan(d)
+    plan = tp.load_named(d, "p")
+    engine.plan_admit(plan, d, engine.World(now=lambda: T0, admit_run=hold(until=T0 + dt.timedelta(hours=1))))
+    with store.transaction(d) as doc:
+        doc["items"]["i0"] = {"state": "done"}  # nothing wants a launch, so no probe
+    c = tw.FakeCoord()
+    engine.attach(d, engine.World(now=lambda: T0), str(tmp_path), "pm-x", "%1", "s")
+
+    def base(at):
+        def make():
+            w = tw._world(c, [])()
+            w.now = lambda: at
+            w.admit_run = Probe(2)
+            return w
+        return make
+    t = watch.tick(d, config.load(), base(T0), oracles_due=False)
+    assert any(x.startswith("admit: held") for x in t.changes)
+    t = watch.tick(d, config.load(), base(T0 + dt.timedelta(hours=2)), oracles_due=False)
+    assert "admit: hold ended" in t.changes
+
+
+def test_a_failed_pm_message_leaves_the_hold_news_owed(tmp_path):
+    d = tw._setup(tmp_path, items=1)
+    admit_plan(d)
+
+    class Failing(tw.FakeCoord):
+        ok = False
+
+        def msg(self, repo, target, text):
+            self.msgs.append((repo, target, text))
+            return self.ok, "inbox full"
+    c = Failing()
+    engine.attach(d, engine.World(now=lambda: T0), str(tmp_path), "pm-x", "%1", "s")
+    probe = hold()
+
+    def base():
+        w = tw._world(c, [])()
+        w.admit_run = probe
+        return w
+    watch.tick(d, config.load(), base, oracles_due=False)
+    c.ok = True
+    t = watch.tick(d, config.load(), base, oracles_due=False)
+    assert any(x.startswith("admit: held") for x in t.changes)

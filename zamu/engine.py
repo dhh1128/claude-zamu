@@ -1211,11 +1211,14 @@ def plan_admit(plan: Plan, plan_dir: Path, world: World, *, force: bool = False)
     if not force:
         saved = store.read(plan_dir).get("admit") or {}
         until = _parse(saved.get("until", ""))
-        if saved.get("verdict") in ("admit", "held") and until and now < until:
+        # A reading from another hook (the plan's `admit` was edited) is not this hook's answer.
+        if (saved.get("verdict") in ("admit", "held") and until and now < until
+                and saved.get("argv") == list(plan.admit)):
             world.admit_seen[key] = saved
             return saved
     reading = admit_mod.probe(plan.admit, plan.name, plan_dir, plan.admit_timeout,
                               world.admit_run or admit_mod.default_run, now)
+    reading["argv"] = list(plan.admit)
     with store.transaction(plan_dir) as doc:
         prior = doc.get("admit")
         doc["admit"] = reading

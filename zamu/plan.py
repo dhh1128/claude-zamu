@@ -16,6 +16,7 @@ Pure apart from `load`, which reads one file.
 from __future__ import annotations
 
 import datetime as dt
+import math
 import re
 import tomllib
 from dataclasses import dataclass, field
@@ -162,7 +163,7 @@ def _admit(meta: Mapping[str, Any], where: str) -> tuple[tuple[str, ...], float]
         raise PlanError(f'{where}: admit must be a non-empty list of non-empty strings, an argv '
                         'run without a shell, such as admit = ["~/bin/plan-admit", "--json"].')
     t = meta.get("admit_timeout_seconds", 30)
-    if isinstance(t, bool) or not isinstance(t, (int, float)) or t <= 0:
+    if isinstance(t, bool) or not isinstance(t, (int, float)) or not math.isfinite(t) or t <= 0:
         raise PlanError(f"{where}: admit_timeout_seconds must be a positive number of seconds.")
     return tuple(v or ()), float(t)
 
