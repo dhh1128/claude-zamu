@@ -11,7 +11,7 @@ from __future__ import annotations
 import datetime as dt
 from typing import Any
 
-from . import budgets, engine, graph, prwatch
+from . import budgets, engine, graph, plan_admit, prwatch
 from .config import Config, ConfigError
 from .plan import Plan
 
@@ -27,6 +27,17 @@ def _ago(iso: str, now: dt.datetime) -> str:
         return "?"
     m = int((now - t).total_seconds() // 60)
     return f"{m}m" if m < 120 else f"{m // 60}h" if m < 48 * 60 else f"{m // 1440}d"
+
+
+def admit_line(plan: Plan, doc: dict[str, Any], now: dt.datetime) -> str:
+    """`held (<reason>)` while the plan's admit hook holds launches, else empty.
+
+    A hold stays shown after its `until` passes, until the hook itself answers otherwise.
+    """
+    reading = plan_admit.for_plan(plan.admit, doc.get("admit"))
+    if not plan.admit or not plan_admit.held(reading):
+        return ""
+    return f"held ({_short(plan_admit.describe(reading), 120)})"
 
 
 def summary(plan: Plan, doc: dict[str, Any], cfg: Config, now: dt.datetime) -> dict[str, Any]:
@@ -219,6 +230,7 @@ def summary(plan: Plan, doc: dict[str, Any], cfg: Config, now: dt.datetime) -> d
             "active": active, "parked": parked,
             "launchable": launch, "idle_workers": idle, "unknown_workers": unknown,
             "budgets": readings,
+            "admit": admit_line(plan, doc, now),
             "slots": max(cap - used, 0), "waiting": waiting,
             "blocked": blocked, "done": [i for i in plan.items if sts[i] == "done"],
             "states": sts}
@@ -241,6 +253,8 @@ def board(plan: Plan, doc: dict[str, Any], cfg: Config, now: dt.datetime) -> str
             suffix = f" — {r['verdict']}" if r.get('verdict') in ('not-now', 'unknown') else ''
             parts.append(f"{name} {_short(detail, 70)}{suffix}")
         out.append('budgets: ' + ' · '.join(parts))
+    if s["admit"]:
+        out.append(f"admit: {s['admit']}")
     if s["attention"]:
         out.append("attention:")
         out += [f"  {a}" for a in s["attention"]]

@@ -12,7 +12,7 @@ from collections import Counter, defaultdict
 from pathlib import Path
 from typing import Any
 
-from . import budget_probes, budgets, config, engine, feedback, friction, graph, procs, store
+from . import budget_probes, budgets, config, engine, feedback, friction, graph, procs, render, store
 from .config import Config
 from .engine import World
 from .plan import Plan, PlanError, load
@@ -541,6 +541,7 @@ def snapshot(cfg: Config, world: World, *, claude_projects: Path | None = None,
             status = "live" if live is True else "dead" if live is False else "?"
         plans.append({"name": plan.name, "counts": counts, "pm": status,
                       "autolaunch": plan.autolaunch,
+                      "admit": render.admit_line(plan, doc, now),
                       "risk": {"item": risk[0].item, "over_days": risk[0].over_days,
                                "due": risk[0].due.isoformat(), "chain": risk[0].chain} if risk else None,
                       "waits": sum(w["id"].startswith(plan.name + "/") for w in waits),
@@ -601,7 +602,8 @@ def board(data: dict[str, Any]) -> str:
         tick = p["last_tick"][:16] if p["last_tick"] else "?"
         risk = p["risk"]
         risk_text = f"{risk['item']}+{risk['over_days']}d" if risk else "-"
-        lines.append(f"{p['name']} {p['slots']}/{box['cap']} ({p['share_pct']}%) {held} RSS {rss} CPU {cpu} spent {spent}; {counts}; PM {p['pm']} auto {'on' if p['autolaunch'] else 'off'} risk {risk_text} waits {p['waits']} tick {tick}")
+        lines.append(f"{p['name']} {p['slots']}/{box['cap']} ({p['share_pct']}%) {held} RSS {rss} CPU {cpu} spent {spent}; {counts}; PM {p['pm']} auto {'on' if p['autolaunch'] else 'off'} risk {risk_text} waits {p['waits']} tick {tick}"
+                     + (f"; admit: {p['admit']}" if p.get("admit") else ""))
     def short(text: str) -> str:
         text = " ".join(text.split())
         return text if len(text) <= 55 else text[:54] + "…"
@@ -615,7 +617,8 @@ def board(data: dict[str, Any]) -> str:
     if fr := data.get("friction"):
         labels = {"adopted": "adopted", "revived": "revived", "admission_holds": "admission holds",
                   "admission_hours": "admission hours", "budget_holds": "budget holds",
-                  "budget_hours": "budget hours", "nagged_waits": "past nag", "pm_reports": "PM reports",
+                  "budget_hours": "budget hours", "admit_holds": "plan admit holds",
+                  "admit_hours": "plan admit hours", "nagged_waits": "past nag", "pm_reports": "PM reports",
                   "verify_reopens": "verify reopens"}
         current, previous = fr["this_week"], fr["previous_week"]
         counts = [f"{label} {current[key]:g} ({current[key] - previous[key]:+g})"

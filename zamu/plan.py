@@ -16,6 +16,7 @@ Pure apart from `load`, which reads one file.
 from __future__ import annotations
 
 import datetime as dt
+import math
 import re
 import tomllib
 from dataclasses import dataclass, field
@@ -109,6 +110,10 @@ class Plan:
     pins: Mapping[str, Pin] = field(default_factory=dict)
     #: Pull requests the PM watches for the whole plan, until each merges or closes.
     watch_prs: tuple[str, ...] = ()
+    #: The plan's admit hook, an argv run without a shell before any worker starts or
+    #: restarts: exit 0 admits, 75 holds, anything else could not look and holds too.
+    admit: tuple[str, ...] = ()
+    admit_timeout: float = 30.0
 
     def dependents(self, item_id: str) -> list[str]:
         return [i.id for i in self.items.values() if item_id in i.depends_on]
@@ -148,6 +153,19 @@ def _strs(v: Any, where: str, key: str) -> tuple[str, ...]:
     if isinstance(v, list) and all(isinstance(x, str) for x in v):
         return tuple(x for x in v if x.strip())
     raise PlanError(f"{where}: {key} must be a string or a list of strings.")
+
+
+def _admit(meta: Mapping[str, Any], where: str) -> tuple[tuple[str, ...], float]:
+    """`admit` is an argv: a non-empty list of non-empty strings, never a shell string."""
+    v = meta.get("admit")
+    if v is not None and not (isinstance(v, list) and v and
+                              all(isinstance(x, str) and x.strip() for x in v)):
+        raise PlanError(f'{where}: admit must be a non-empty list of non-empty strings, an argv '
+                        'run without a shell, such as admit = ["~/bin/plan-admit", "--json"].')
+    t = meta.get("admit_timeout_seconds", 30)
+    if isinstance(t, bool) or not isinstance(t, (int, float)) or not math.isfinite(t) or t <= 0:
+        raise PlanError(f"{where}: admit_timeout_seconds must be a positive number of seconds.")
+    return tuple(v or ()), float(t)
 
 
 def _prs(v: Any, where: str) -> tuple[str, ...]:
@@ -284,13 +302,15 @@ def parse(text: str, path: Path, name: str | None = None) -> Plan:
         for r in it.rests_on:
             if r not in pins:
                 raise PlanError(f"item {it.id!r} rests on pin {r!r}, which is not in [pins].")
+    admit, admit_timeout = _admit(meta, f"{path} [plan]")
     rules = str(meta.get("rules", "")).strip()
     plan = Plan(name=name or str(meta.get("name") or base.name), path=path, items=items,
                 common_brief=_path(str(meta.get("common_brief", "")), base),
                 due=plan_due, max_workers=mw, autolaunch=bool(meta.get("autolaunch", False)),
                 rules=_path(rules, base) if rules else str(base / "rules.md"),
                 owns=tuple(_path(o, base) for o in _strs(meta.get("owns"), f"{path} [plan]", "owns")),
-                pins=pins, watch_prs=_prs(meta.get("watch_prs"), f"{path} [plan]"))
+                pins=pins, watch_prs=_prs(meta.get("watch_prs"), f"{path} [plan]"),
+                admit=admit, admit_timeout=admit_timeout)
     validate(plan)
     return plan
 

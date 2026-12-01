@@ -84,6 +84,8 @@ Idle workers are parked or retired, never kept warm on speculation. When a worke
 
 The cap on live workers comes from config; `zamu` refuses past it and ready items queue. Do not try to get round it by launching by hand.
 
+A plan may name an admit hook (`[plan] admit`), its own rules for when it may start work: working hours, a spend projection, too many open PRs, an outside blocker. While it holds, the board says `admit: held (<reason>)` and nothing in the plan starts or restarts. `zamu admit` asks it again now, which is how to pick up an exception Daniel granted through the hook's own override file. Pass `zamu launch --go --admit-override "<why>"` only when Daniel has said to launch despite the hook, and put his words in the why; never use it because a hold is inconvenient. A hold never stops a live worker.
+
 An idle worker can be parked after the configured delay: zamu closes its owned window and keeps its conversation, worktree, last report, ask IDs and dirty file list. The board shows `parked` without counting a slot. The watcher resumes it when its named asks have all left the open queue. For a wait with no named ask, the PM can resume it with `zamu resume <id> --unblocked "what changed"`; this uses normal launch admission and tells the worker what changed. Inspect `zamu show <id>` before deciding an unlabelled wait is over.
 
 ## Review and landing

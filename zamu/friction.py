@@ -8,7 +8,8 @@ from collections import defaultdict
 from . import store
 
 KEYS = ("adopted", "revived", "admission_holds", "admission_hours", "budget_holds",
-        "budget_hours", "nagged_waits", "pm_reports", "verify_reopens")
+        "budget_hours", "admit_holds", "admit_hours", "nagged_waits", "pm_reports",
+        "verify_reopens")
 
 
 def _at(raw: str) -> dt.datetime | None:
@@ -59,7 +60,7 @@ def totals(plan_dirs: list, now: dt.datetime) -> dict:
                     dead.discard(item)
             if what == "launch_hold":
                 reason = ev.get("reason")
-                if reason not in ("admission", "budget"):
+                if reason not in ("admission", "budget", "admit"):
                     continue
                 key = (item, reason)
                 if ev.get("state") == "start":

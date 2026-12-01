@@ -35,7 +35,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable
 
-from . import config, engine, graph, render, store
+from . import config, engine, graph, plan_admit, render, store
 from .launch import LaunchError
 from .plan import PlanError, load
 
@@ -115,7 +115,9 @@ def tick(plan_dir: Path, cfg: config.Config, base_world: Callable[[], engine.Wor
     t.changes += engine.pulse(plan, plan_dir, cfg, w, oracles_due=oracles_due,
                               notify_parks=False)["changes"]
 
-    if launch and plan.autolaunch:
+    # The plan's own admit hook is asked once, and only when something could start; while it
+    # holds, no path below would get past commit_launch, so none is tried.
+    if launch and plan.autolaunch and not engine.admit_holds(plan, plan_dir, w):
         for iid in engine.ready_to_resume(plan, plan_dir, cfg, w):
             try:
                 (ln,) = engine.prepare(plan, plan_dir, cfg, w, [iid], parked=True)
@@ -162,6 +164,10 @@ def finish_tick(t: Tick, plan, plan_dir: Path, cfg: config.Config,
     t.changes += [change for change in engine.check_pm(plan, plan_dir, cfg, w)
                   if change != "PM seen alive"]
 
+    try:
+        engine.recheck_expired_hold(plan, plan_dir, w)
+    except (store.StoreError, OSError) as e:
+        t.errors.append(f"could not ask the admit hook again: {e}")
     with store.transaction(plan_dir) as doc:
         now = w.now()
         lines = render.summary(plan, doc, cfg, now)["attention"]
@@ -190,12 +196,46 @@ def finish_tick(t: Tick, plan, plan_dir: Path, cfg: config.Config,
         if busy and (last is None or now - last >= BUSY_REPEAT):
             t.attention.append(busy)
             watch_state["busy_notified_at"] = engine._iso(now)
+        admit_told_before = watch_state.get("admit_told")
+        _admit_transition(t, plan, doc, watch_state)
         doc["watch"]["last_tick"] = engine._iso(now)
         pm = dict(doc.get("pm", {}))
     if notify and t.news and pm.get("repo") and pm.get("target") and pm.get("status") != "dead":
         ok, why = w.coord.msg(pm["repo"], pm["target"], t.digest())
         if not ok:
             t.errors.append(f"could not message the PM: {why}")
+            # Unsaid, so still owed: the next tick says the admit transition again.
+            with store.transaction(plan_dir) as doc:
+                ws = doc.setdefault("watch", {})
+                if admit_told_before is None:
+                    ws.pop("admit_told", None)
+                else:
+                    ws["admit_told"] = admit_told_before
+
+
+def _admit_transition(t: Tick, plan, doc: dict[str, Any], watch_state: dict[str, Any]) -> None:
+    """Tell the PM once when the plan's admit hook begins to hold, and once when it stops.
+
+    Whichever command took the reading (this tick, `zamu launch --go`, `zamu admit`), the
+    watcher is what says so, and it remembers what it last said rather than repeating it each
+    tick (field note 2026-10-13: the repeated "box is busy" message).
+    """
+    if not plan.admit:
+        watch_state.pop("admit_told", None)
+        return
+    reading = plan_admit.for_plan(plan.admit, doc.get("admit"))
+    if not reading:
+        return  # the hook named now has not been asked yet; say nothing either way
+    # Only the hook's own answer ends a hold: an expired `until` is asked again first
+    # (engine.recheck_expired_hold), never taken as the end by itself.
+    now_held = plan_admit.held(reading)
+    told = watch_state.get("admit_told") == "held"
+    if now_held and not told:
+        t.changes.append(f"admit: held ({plan_admit.describe(reading)})")
+        watch_state["admit_told"] = "held"
+    elif told and not now_held:
+        t.changes.append("admit: hold ended")
+        watch_state.pop("admit_told", None)
 
 
 def cycle(ref: str | None, cfg: config.Config, base_world: Callable[[], engine.World],
@@ -227,6 +267,8 @@ def cycle(ref: str | None, cfg: config.Config, base_world: Callable[[], engine.W
             if not plan or not plan.autolaunch or w is None:
                 continue
             try:
+                if engine.admit_holds(plan, d, w):
+                    continue
                 doc = store.read(d)
                 ready = engine.ready_to_fill(plan, d, cfg, w, all_candidates=True)
                 resumable = engine.ready_to_resume(plan, d, cfg, w)
