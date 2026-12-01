@@ -362,6 +362,7 @@ def test_a_shared_marketplace_counts_only_this_plugins_commits(box, tmp_path):
     rec = plugins / "installed_plugins.json"
 
     def install(sha):
+        (tmp_path / sha[:8]).mkdir(exist_ok=True)
         rec.write_text(json.dumps({"plugins": {"mine@official": [
             {"installPath": str(tmp_path / sha[:8]), "gitCommitSha": sha}]}}))
     install(old)
@@ -370,3 +371,58 @@ def test_a_shared_marketplace_counts_only_this_plugins_commits(box, tmp_path):
     commit(market, "plugins/other/skills/other/SKILL.md", "v1", "someone else's plugin")
     install(git("rev-parse", "HEAD", cwd=market).strip())
     assert engine.dep_pass(plan, d, box.world()) == ([], [])
+
+
+# --- the first hostile review ----------------------------------------------------------------
+
+def test_a_baselined_file_that_is_removed_is_said_once_as_no_longer_found(box, tmp_path):
+    plan, d = plan_at(tmp_path)
+    engine.dep_baseline(plan, d, box.world())
+    (box.cdir / "settings.json").unlink()
+    (line,), _ = engine.dep_pass(plan, d, box.world())
+    assert "settings.json no longer found" in line and "changed" not in line
+    assert engine.dep_pass(plan, d, box.world()) == ([], [])
+
+
+def test_a_plugin_whose_install_is_gone_is_unreadable(tmp_path):
+    rec = tmp_path / "installed_plugins.json"
+    rec.write_text(json.dumps({"plugins": {"p@m": [{"installPath": str(tmp_path / "gone"),
+                                                    "gitCommitSha": "abc"}]}}))
+    src = deps.Source(key="plugin:p@m", kind="plugin", label="p@m", record=str(rec))
+    assert deps.snapshot(src) is None
+
+
+@pytest.mark.parametrize("body", ['{"plugins": ["bad"]}', '["x"]', '{"plugins": {"p@m": 3}}'])
+def test_wrong_shaped_plugin_records_do_not_crash(tmp_path, body):
+    (tmp_path / "plugins").mkdir()
+    (tmp_path / "plugins" / "installed_plugins.json").write_text(body)
+    (tmp_path / "plugins" / "known_marketplaces.json").write_text('["bad"]')
+    for s in deps.discover(tmp_path, (), lambda n: None):
+        assert deps.snapshot(s) is None
+
+
+def test_a_change_another_pass_already_reported_is_not_said_again(box, tmp_path, monkeypatch):
+    plan, d = plan_at(tmp_path)
+    engine.dep_baseline(plan, d, box.world())
+    commit(box.repo, "claude/CLAUDE.core.md", "v2", "core v2")
+    real = engine._dep_snaps
+    # Simulate the other pass: it records the new version between our read and our write.
+    first = engine.dep_pass
+    monkeypatch.setattr(engine, "_dep_snaps", lambda sources: (
+        monkeypatch.setattr(engine, "_dep_snaps", real), real(sources),
+        first(plan, d, box.world()))[1])
+    assert engine.dep_pass(plan, d, box.world()) == ([], [])
+
+
+def test_pm_dash_dash_rebaseline_is_accepted(box, tmp_path, monkeypatch):
+    plan, d = plan_at(tmp_path)
+    monkeypatch.setattr(cli, "world", box.world)
+    monkeypatch.setattr(config, "resolve_plan_dir", lambda name: d)
+    assert cli.main(["pm", "--rebaseline", "plan"]) == 0
+    assert "deps" in store.read(d)
+
+
+def test_the_service_carries_the_account_config_dir(tmp_path):
+    _, _, _, unit = watch.service_files(tmp_path, {"CLAUDE_CONFIG_DIR": "/x/claude"})
+    assert 'Environment="CLAUDE_CONFIG_DIR=/x/claude"' in unit
+    assert "CLAUDE_CONFIG_DIR" in watch.SERVICE_ENV and "ZAMU_DEP_CLIS" in watch.SERVICE_ENV

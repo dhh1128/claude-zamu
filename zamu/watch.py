@@ -453,4 +453,6 @@ WantedBy=default.target
 
 
 SERVICE_ENV = ("PATH", "ZAMU_HOME", "ZAMU_CONFIG", "ZAMU_USER", "SESSION_COORD_USER",
-               "FOREMAN_HOME", "FOREMAN_CONFIG", "FOREMAN_USER", "TMUX_TMPDIR")
+               "FOREMAN_HOME", "FOREMAN_CONFIG", "FOREMAN_USER", "TMUX_TMPDIR",
+               # Tool drift reads the PM account's config directory and CLI list.
+               "CLAUDE_CONFIG_DIR", "ZAMU_DEP_CLIS")

@@ -809,6 +809,8 @@ def main(argv: list[str] | None = None) -> int:
     if argv[:1] == ["budget"]:
         from .budget_probes import main as budget_main
         return budget_main(argv[1:])
+    if argv[:2] == ["pm", "--rebaseline"]:
+        argv = ["pm", "rebaseline", *argv[2:]]  # the spelling the dep-drift brief used
     args = build_parser().parse_args(argv)
     try:
         return args.func(args)

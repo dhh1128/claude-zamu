@@ -2226,7 +2226,8 @@ def dep_sources(plan: Plan, world: World) -> "list[deps_mod.Source] | None":
             return world.dep_sources(plan)
         return deps_mod.discover(deps_mod.config_dir(), deps_mod.cli_names(), world.which,
                                  plan.depends_on_tools)
-    except OSError:
+    except (OSError, ValueError, TypeError, AttributeError):
+        # Discovery reads files other programs write; a shape it did not expect is could not look.
         return None
 
 
@@ -2253,7 +2254,7 @@ def dep_baseline(plan: Plan, plan_dir: Path, world: World, why: str = "pm") -> s
     with store.transaction(plan_dir) as doc:
         good = {k: v for k, v in snaps.items() if v is not None}
         doc["deps"] = {"at": _iso(now), "base": good, "seen": dict(good), "changes": {},
-                       "unreadable": []}
+                       "unreadable": [], "labels": {s.key: s.label for s in sources}}
     _event(plan_dir, now, "", "deps_baseline", why=why, sources=len(good),
            unreadable=len(snaps) - len(good))
     bad = sorted(s.label for s in sources if snaps[s.key] is None)
@@ -2304,6 +2305,7 @@ def dep_pass(plan: Plan, plan_dir: Path, world: World) -> tuple[list[str], list[
     quiet: list[str] = []
     updates: dict[str, tuple[dict[str, Any] | None, dict[str, Any], dict[str, Any] | None]] = {}
     unread = set((dd or {}).get("unreadable", []))
+    lines_by_key: dict[str, str] = {}
     if dd:
         base, seen = dd.get("base", {}), dd.get("seen", {})
         for s in sources:
@@ -2329,6 +2331,16 @@ def dep_pass(plan: Plan, plan_dir: Path, world: World) -> tuple[list[str], list[
             line = (f"tools: {s.label} changed ({deps_mod.describe(new['classes'], s.label)})"
                     + _subjects(new["subjects"]) + f"; {_dep_action(new['classes'], paths)}")
             (quiet if set(new["classes"]) == {deps_mod.CLI} else wake).append(line)
+            lines_by_key[s.key] = line
+        # A baselined source that discovery no longer finds (a removed settings.json, an
+        # uninstalled plugin) could not be looked at: said once, never as a change.
+        found = {s.key for s in sources}
+        labels = dd.get("labels", {})
+        for key in sorted(set(base) - found):
+            if key not in unread:
+                unread.add(key)
+                wake.append(f"tools: {labels.get(key, key)} no longer found ({key}); "
+                            "not counted as a change")
 
     tells: list[tuple[str, str, str]] = []
     sts = graph.states(plan, snap)
@@ -2360,7 +2372,11 @@ def dep_pass(plan: Plan, plan_dir: Path, world: World) -> tuple[list[str], list[
             if live and live.get("at") == dd.get("at"):
                 for key, (prev, cur, rec) in updates.items():
                     if live["seen"].get(key) != prev:
-                        continue  # another pass got here first and reported it
+                        # Another pass got here first and reported it; do not say it twice.
+                        stale = lines_by_key.get(key)
+                        wake = [ln for ln in wake if ln != stale]
+                        quiet = [ln for ln in quiet if ln != stale]
+                        continue
                     live["seen"][key] = cur
                     if rec is None:
                         live["changes"].pop(key, None)

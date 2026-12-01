@@ -122,17 +122,22 @@ def _plugins(cdir: Path) -> list[Source]:
     record = cdir / "plugins" / "installed_plugins.json"
     try:
         doc = json.loads(record.read_text())
+    except (OSError, ValueError):
+        return []
+    try:
         markets = json.loads((cdir / "plugins" / "known_marketplaces.json").read_text())
     except (OSError, ValueError):
         markets = {}
-        try:
-            doc = json.loads(record.read_text())
-        except (OSError, ValueError):
-            return []
+    plugins = doc.get("plugins") if isinstance(doc, dict) else None
+    if not isinstance(plugins, dict):
+        return []
+    if not isinstance(markets, dict):
+        markets = {}
     out = []
-    for pid, installs in sorted((doc.get("plugins") or {}).items()):
-        market = pid.partition("@")[2]
-        loc = (markets.get(market) or {}).get("installLocation", "")
+    for pid in sorted(k for k in plugins if isinstance(k, str)):
+        market = markets.get(pid.partition("@")[2])
+        loc = market.get("installLocation", "") if isinstance(market, dict) else ""
+        loc = loc if isinstance(loc, str) else ""
         out.append(Source(key=f"plugin:{pid}", kind="plugin", label=pid, record=str(record),
                           diff_repo=loc))
     return out
@@ -218,8 +223,10 @@ def snapshot(src: Source) -> dict[str, Any] | None:
         rec = installs[0]
     except (OSError, ValueError, KeyError, IndexError, TypeError):
         return None
-    if not rec.get("installPath"):
+    if not isinstance(rec, dict) or not isinstance(rec.get("installPath"), str):
         return None
+    if not Path(rec["installPath"]).is_dir():
+        return None  # the install it names is gone: could not look, not unchanged
     return {"sha": rec.get("gitCommitSha") or rec.get("version", ""), "path": rec["installPath"]}
 
 
