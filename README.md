@@ -112,6 +112,7 @@ zamu launch --ready         what would launch now; prints the exact commands, ru
 zamu launch --ready --go    create worktrees, open tmux windows, start workers
 zamu launch --relaunch <id> --go   resume a dead worker's conversation
 zamu resume <id>              resume a parked worker when its named asks close
+zamu admit                  ask the plan's admit hook now: 0 admits, 75 holds, 2 could not look
 zamu resume <id> --unblocked "why"   PM clears a wait with no named ask
 zamu adopt <id> --session <sid>   take on a worker started by hand
 zamu worker add <wid> --engine codex|subagent|claude [--pane] [--session]
@@ -207,6 +208,16 @@ probe = ["zamu", "budget", "claude", "--projects", "~/.claude/projects", "--max-
 An item with no `tier` or `model` uses its engine's default model. A tier requires a mapping for the engine chosen at launch; a missing mapping stops that launch with a configuration error. An explicit `model` on the item takes precedence over its tier and uses the engine's default reasoning effort. `zamu launch` shows the tier and resolved model in its dry run, and `zamu show` shows the planned or launched model. Claude receives `--model`; Codex receives `-m` and, when configured, `-c model_reasoning_effort=...`. Budgets remain keyed to the engine account, and the chosen model is saved on the launch record.
 
 A probe prints one JSON object with optional `figure`, `used_pct`, `resets_at`, and `estimate` fields. Exit 0 admits, 75 means not now, and any other exit means zamu could not look. A missing budget entry always admits that engine through this check. An unknown reading can be used only if no preferred engine admits; the board shows it as unknown. CPU and memory admission still falls back to the count cap when its check cannot look. The difference is deliberate: a budget failure can consume a whole worker session, while a box check failure is bounded by the worker count.
+
+A plan can carry rules of its own about when it may start work, which the box's config cannot express without stopping every plan on the box: no new work during its owner's working hours, none while a usage window projects past its limit, none while it has too many open pull requests or while CI minutes or a login have run out. These go in a command the plan names, its admit hook:
+
+```toml
+[plan]
+admit = ["~/bin/backlog-admit", "--max-open-prs", "10"]   # an argv, run without a shell
+admit_timeout_seconds = 30                                 # optional; the default
+```
+
+`~` and `$ZAMU_PLAN_DIR` are expanded in the argv; it runs in the plan's directory with `ZAMU_PLAN_DIR` and `ZAMU_PLAN` in its environment. Exit 0 admits, 75 means not now, and anything else, a timeout, or output that is not one JSON object means zamu could not look. Stdout is optional JSON, `{"reason": "work hours until 18:00 MST", "until": "2026-12-01T18:00:00-07:00"}`: `reason` is shown to people, and `until`, a time with a zone, lets zamu skip asking again before then. Could not look holds the launch, unlike box admission, which falls back to the count cap: the hook exists to prevent spend, so an answer nobody could read must not spend. The hook is asked before every start or restart of a worker in the plan (`launch --go`, `--relaunch`, `resume`, and the watcher's autolaunch, resume and restart for a PR), at most once per command or watcher tick, and never stops or parks a live worker. A dry run asks it and says what it heard beside each launch, but still prints the commands. `zamu launch --go --admit-override "<why>"` (or `zamu resume … --admit-override`) skips it for a launch a person directs, and logs the reason and who gave it in `events.jsonl`. `zamu admit [--plan P]` asks it now, ignoring `until`, and prints the verdict, the reason and how long it took; its exit status is 0, 75, or 2 for could not look. The board and the portfolio show `admit: held (<reason>)`, the watcher tells the PM once when a hold begins and once when it ends, and holds count in the portfolio's friction line. A plan without `admit` is unaffected.
 
 `zamu budget codex` reads Codex rollout limits. `zamu budget openrouter --min-usd 5` reads the OpenRouter key via `llm keys get openrouter` and checks remaining credit. `zamu budget claude` estimates usage from one account's transcript directory; run `zamu budget claude --projects ~/.claude/projects calibrate 76` after reading 76% on Claude's usage page to set its allowance. For a known weekly reset, pass `--reset "Thu 17:00 UTC"`; without it the estimate uses a rolling seven day window. `~/.config/budget/claude.toml` can set `[model_factors]` for `opus`, `sonnet`, and `haiku`; the defaults are 5, 3, and 1. The Claude figure is an estimate and needs recalibration if its model mix changes.
 

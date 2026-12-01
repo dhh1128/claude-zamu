@@ -10,7 +10,7 @@ import subprocess
 import sys
 from pathlib import Path
 
-from . import config, engine, render, store
+from . import config, engine, plan_admit, render, store
 from .config import ConfigError
 from .launch import LaunchError
 from .oracles import OracleError
@@ -350,15 +350,26 @@ def cmd_launch(args) -> int:
                                      "no ready build items, or no free slots."))
         return 0
     launches = engine.prepare(plan, d, cfg, w, ids, relaunch=args.relaunch)
+    override = (args.admit_override or "").strip()
+    gate = ""
+    if plan.admit:
+        # A dry run asks too, and says what it heard, but still prints the commands: a dry run
+        # that refuses hides the very launch it was asked to show (field note 2026-10-13).
+        if override:
+            gate = f", admit overridden ({override})"
+        else:
+            r = engine.plan_admit(plan, d, w)
+            gate = (f", admit held ({plan_admit.describe(r)})" if plan_admit.held(r)
+                    else ", admit yes")
     for ln in launches:
         print(f"# {ln.item}: worktree {ln.worktree}, session {ln.session}"
               + (" (resume)" if ln.resume else "")
               + f", tier {ln.tier or 'default'}, model {ln.model or 'default'}"
-              + (f", reasoning {ln.reasoning_effort}" if ln.reasoning_effort else ""))
+              + (f", reasoning {ln.reasoning_effort}" if ln.reasoning_effort else "") + gate)
         for s in ln.steps:
             print(s.shell())
         if args.go:
-            got = engine.commit_launch(plan, d, cfg, w, ln)
+            got = engine.commit_launch(plan, d, cfg, w, ln, admit_override=override)
             print(f"# launched {ln.item} in pane {got.get('pane', '?')}")
     if not args.go:
         print("# dry run: nothing was executed. Add --go to run these. (The session id is "
@@ -371,9 +382,24 @@ def cmd_resume(args) -> int:
     cfg, w = config.load(), world()
     ln, = engine.prepare(plan, d, cfg, w, [args.item], parked=True,
                          unblocked=args.unblocked or "")
-    got = engine.commit_launch(plan, d, cfg, w, ln)
+    got = engine.commit_launch(plan, d, cfg, w, ln,
+                               admit_override=(args.admit_override or "").strip())
     print(f"resumed {args.item} in pane {got.get('pane', '?')}")
     return 0
+
+
+def cmd_admit(args) -> int:
+    """Run the plan's admit hook now; exit 0 admits, 75 holds, 2 could not look."""
+    plan, d = _load(args)
+    if not plan.admit:
+        print(f"plan {plan.name} has no admit hook; its launches are admitted.")
+        return 0
+    r = engine.plan_admit(plan, d, world(), force=True)
+    verdict = {"admit": "yes", "held": "held"}.get(r["verdict"], "could not look")
+    print(f"admit {verdict}" + (f": {r['reason']}" if r.get("reason") else "")
+          + (f"; until {r['until']}" if r.get("until") else "")
+          + f" (took {r.get('took', 0):g}s)")
+    return {"admit": 0, "held": plan_admit.EXIT_HOLD}.get(r["verdict"], 2)
 
 
 def cmd_adopt(args) -> int:
@@ -648,12 +674,19 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--relaunch", action="store_true",
                    help="resume a dead worker's own conversation in a new window")
     s.add_argument("--go", action="store_true", help="execute; without it, only print")
+    s.add_argument("--admit-override", metavar="WHY",
+                   help="skip the plan's admit hook for this launch, when the user directs it; logged")
     s.set_defaults(func=cmd_launch)
     s = sub.add_parser("resume", help="resume a parked worker in its saved conversation")
     plan_arg(s)
     s.add_argument("item")
     s.add_argument("--unblocked", metavar="WHY", help="PM says an unlabelled or unfiled wait is over")
+    s.add_argument("--admit-override", metavar="WHY",
+                   help="skip the plan's admit hook for this resume, when the user directs it; logged")
     s.set_defaults(func=cmd_resume)
+    s = sub.add_parser("admit", help="run the plan's admit hook now and print its verdict")
+    plan_arg(s)
+    s.set_defaults(func=cmd_admit)
     s = sub.add_parser("adopt", help="take on a worker that was started by hand")
     plan_arg(s)
     s.add_argument("item")

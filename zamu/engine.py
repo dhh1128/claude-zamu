@@ -19,7 +19,7 @@ from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any, Callable
 
-from . import budgets, graph, launch as launch_mod, oracles, pane as pane_mod, procs as procs_mod, prwatch, store
+from . import budgets, graph, launch as launch_mod, oracles, pane as pane_mod, plan_admit as admit_mod, procs as procs_mod, prwatch, store
 from .config import Config, ConfigError, ModelSpec
 from .coord import Coord
 from .plan import Item, Plan
@@ -63,6 +63,11 @@ class World:
     merge_locked: Callable[[str], "bool | None"] | None = None
     codex_session: Callable[[str, str], "str | None"] = lambda tree, since: None
     budget_run: Callable[[list[str]], tuple[int, str, str]] | None = None
+    #: Runs a plan's admit hook: (argv, cwd, timeout, env) -> (rc, out, err). None: subprocess.
+    admit_run: "admit_mod.Runner | None" = None
+    #: Admit readings this World has already taken, by plan directory. A World lives for one
+    #: command or one watcher tick, so a plan's hook runs at most once in either.
+    admit_seen: dict = field(default_factory=dict)
 
 
 class EngineError(RuntimeError):
@@ -71,6 +76,10 @@ class EngineError(RuntimeError):
 
 class BusyError(EngineError):
     """Admission refused a launch; a watcher may retry silently next tick."""
+
+
+class AdmitHeld(BusyError):
+    """The plan's own admit hook holds launches: not now, or it could not be asked."""
 
 
 def _iso(t: dt.datetime) -> str:
@@ -880,6 +889,8 @@ def _record_launch_holds(plan: Plan, plan_dir: Path, doc: dict[str, Any], cfg: C
                              for e in plan.items[iid].engines))
     wanted.update((iid, "budget") for iid in budget_waiting(
         plan, doc, cfg, readings, ignore_admission=True))
+    if plan.admit and admit_mod.held(doc.get("admit")):
+        wanted.update((iid, "admit") for iid in ready)
     prior = {(iid, reason) for iid, reasons in doc.get("friction_holds", {}).items()
              for reason in reasons}
     for iid, reason in sorted(wanted - prior):
@@ -1183,6 +1194,54 @@ def admit(cfg: Config, world: World) -> tuple[bool | None, str]:
     return None, f"admission check failed (exit {rc}): {text}"
 
 
+def plan_admit(plan: Plan, plan_dir: Path, world: World, *, force: bool = False) -> dict[str, Any]:
+    """The plan's admit verdict now: {"verdict": admit|held|unknown, "reason", "until", ...}.
+
+    No hook: admit, with nothing run or saved. A saved reading whose `until` has not passed is
+    reused without running the hook, which is what `until` is for; otherwise the hook runs, at
+    most once per World. `force` always runs it (`zamu admit`). The reading is saved in state so
+    the board, the portfolio and the watcher's PM message read the same answer.
+    """
+    if not plan.admit:
+        return {"verdict": "admit", "reason": ""}
+    key = str(plan_dir)
+    if not force and key in world.admit_seen:
+        return world.admit_seen[key]
+    now = world.now()
+    if not force:
+        saved = store.read(plan_dir).get("admit") or {}
+        until = _parse(saved.get("until", ""))
+        if saved.get("verdict") in ("admit", "held") and until and now < until:
+            world.admit_seen[key] = saved
+            return saved
+    reading = admit_mod.probe(plan.admit, plan.name, plan_dir, plan.admit_timeout,
+                              world.admit_run or admit_mod.default_run, now)
+    with store.transaction(plan_dir) as doc:
+        prior = doc.get("admit")
+        doc["admit"] = reading
+        if prior is None or admit_mod.held(prior) != admit_mod.held(reading):
+            _event(plan_dir, now, "", "admit", verdict=reading["verdict"],
+                   reason=reading.get("reason", ""))
+    world.admit_seen[key] = reading
+    return reading
+
+
+def launch_wanted(plan: Plan, plan_dir: Path) -> bool:
+    """Whether anything in the plan could start a worker now: a ready build item, a parked
+    worker, or a worker owed PR news. Read from state only, so it costs nothing to ask."""
+    doc = store.read(plan_dir)
+    sts = graph.states(plan, doc)
+    return (bool(graph.launchable(plan, sts)) or any(st == "parked" for st in sts.values())
+            or bool(revive_for_prs(plan, plan_dir)))
+
+
+def admit_holds(plan: Plan, plan_dir: Path, world: World) -> bool:
+    """For the watcher: whether the plan's hook holds launches, asked only when one is wanted."""
+    if not plan.admit or not launch_wanted(plan, plan_dir):
+        return False
+    return admit_mod.held(plan_admit(plan, plan_dir, world))
+
+
 def prepare(plan: Plan, plan_dir: Path, cfg: Config, world: World, ids: list[str],
             relaunch: bool = False, parked: bool = False,
             unblocked: str = "") -> list[launch_mod.Launch]:
@@ -1406,10 +1465,23 @@ def ready_to_fill(plan: Plan, plan_dir: Path, cfg: Config,
 
 
 def commit_launch(plan: Plan, plan_dir: Path, cfg: Config, world: World,
-                  ln: launch_mod.Launch, gated: bool = False) -> dict[str, str]:
-    """Execute one launch and record it. The cap is re-checked under the lock."""
+                  ln: launch_mod.Launch, gated: bool = False,
+                  admit_override: str = "") -> dict[str, str]:
+    """Execute one launch and record it. The cap is re-checked under the lock.
+
+    Every start and restart of a worker passes through here, so the plan's admit hook is asked
+    here, before the machine lock is taken (the hook may take its whole timeout). A human-directed
+    `admit_override` skips it and is logged with its reason and who gave it.
+    """
     now = world.now()
     from . import config
+    override = admit_override.strip()
+    if plan.admit and not override:
+        reading = plan_admit(plan, plan_dir, world)
+        if admit_mod.held(reading):
+            raise AdmitHeld(f"plan {plan.name}'s admit hook holds launches, so {ln.item} waits: "
+                            f"{admit_mod.describe(reading)}. A launch the user directs can pass "
+                            "--admit-override WHY.")
     # Two PMs launching at once could each see the last free slot. The machine lock makes the
     # check-then-launch atomic across plans; the plan lock below still guards this plan's state.
     with store.locked(config.home(), wait=120), store.locked(plan_dir):
@@ -1473,6 +1545,9 @@ def commit_launch(plan: Plan, plan_dir: Path, cfg: Config, world: World,
         store.write(plan_dir, doc)
         _event(plan_dir, now, ln.item, "relaunch" if ln.resume else "launch",
                session=ln.session, pane=got.get("pane", ""), worktree=ln.worktree)
+        if plan.admit and override:
+            _event(plan_dir, now, ln.item, "admit_override", reason=override,
+                   actor=user_name(), pane=world.pane())
     return got
 
 
