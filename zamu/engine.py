@@ -1204,16 +1204,14 @@ def plan_admit(plan: Plan, plan_dir: Path, world: World, *, force: bool = False)
     """
     if not plan.admit:
         return {"verdict": "admit", "reason": ""}
-    key = str(plan_dir)
+    key = (str(plan_dir), plan.admit)
     if not force and key in world.admit_seen:
         return world.admit_seen[key]
     now = world.now()
     if not force:
-        saved = store.read(plan_dir).get("admit") or {}
+        saved = admit_mod.for_plan(plan.admit, store.read(plan_dir).get("admit")) or {}
         until = _parse(saved.get("until", ""))
-        # A reading from another hook (the plan's `admit` was edited) is not this hook's answer.
-        if (saved.get("verdict") in ("admit", "held") and until and now < until
-                and saved.get("argv") == list(plan.admit)):
+        if saved.get("verdict") in ("admit", "held") and until and now < until:
             world.admit_seen[key] = saved
             return saved
     reading = admit_mod.probe(plan.admit, plan.name, plan_dir, plan.admit_timeout,
@@ -1227,6 +1225,17 @@ def plan_admit(plan: Plan, plan_dir: Path, world: World, *, force: bool = False)
                    reason=reading.get("reason", ""))
     world.admit_seen[key] = reading
     return reading
+
+
+def recheck_expired_hold(plan: Plan, plan_dir: Path, world: World) -> None:
+    """Ask the hook again once a saved hold's `until` has passed, so the PM hears whether the
+    hold really ended from the hook itself, even when nothing in the plan wants to launch."""
+    if not plan.admit:
+        return
+    saved = admit_mod.for_plan(plan.admit, store.read(plan_dir).get("admit"))
+    until = _parse((saved or {}).get("until", ""))
+    if admit_mod.held(saved) and until and world.now() >= until:
+        plan_admit(plan, plan_dir, world)
 
 
 def launch_wanted(plan: Plan, plan_dir: Path) -> bool:

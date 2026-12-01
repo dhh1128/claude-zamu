@@ -421,27 +421,66 @@ def test_a_dry_run_with_an_override_still_asks_and_says_both(tmp_path, monkeypat
     assert "admit held (work hours until 18:00 MST), overridden (Daniel said go)" in out
 
 
-def test_an_expired_hold_reports_its_end_without_a_probe(tmp_path):
+def test_an_expired_hold_is_asked_again_and_reported_from_the_answer(tmp_path):
     d = tw._setup(tmp_path, items=1)
     admit_plan(d)
     plan = tp.load_named(d, "p")
     engine.plan_admit(plan, d, engine.World(now=lambda: T0, admit_run=hold(until=T0 + dt.timedelta(hours=1))))
     with store.transaction(d) as doc:
-        doc["items"]["i0"] = {"state": "done"}  # nothing wants a launch, so no probe
+        doc["items"]["i0"] = {"state": "done"}  # nothing wants a launch
     c = tw.FakeCoord()
     engine.attach(d, engine.World(now=lambda: T0), str(tmp_path), "pm-x", "%1", "s")
+    probe = hold("still blocked")
 
     def base(at):
         def make():
             w = tw._world(c, [])()
             w.now = lambda: at
-            w.admit_run = Probe(2)
+            w.admit_run = probe
             return w
         return make
     t = watch.tick(d, config.load(), base(T0), oracles_due=False)
-    assert any(x.startswith("admit: held") for x in t.changes)
+    assert any(x.startswith("admit: held") for x in t.changes) and probe.calls == []
+    # Past until, the hook is asked; it still holds, so nothing is said to have ended.
     t = watch.tick(d, config.load(), base(T0 + dt.timedelta(hours=2)), oracles_due=False)
-    assert "admit: hold ended" in t.changes
+    assert len(probe.calls) == 1 and "admit: hold ended" not in t.changes
+    probe.rc, probe.out = 0, ""
+    later = T0 + dt.timedelta(hours=3)
+    t = watch.tick(d, config.load(), base(later), oracles_due=False)
+    assert "admit: hold ended" not in t.changes  # no until on the new hold, so not asked
+    assert len(probe.calls) == 1
+
+
+def test_one_world_does_not_reuse_another_hooks_answer(tmp_path):
+    plan = setup(tmp_path)
+    w = engine.World(now=lambda: T0, admit_run=Probe(0))
+    engine.plan_admit(plan, tmp_path, w)
+    changed = parse('[plan]\nadmit = ["other-hook"]\n' + ITEM, tmp_path / "plan.toml")
+    w.admit_run = hold()
+    assert engine.plan_admit(changed, tmp_path, w)["verdict"] == "held"
+
+
+def test_a_previous_hooks_hold_is_not_shown_or_announced(tmp_path):
+    d = tw._setup(tmp_path, items=1)
+    admit_plan(d, "old-hook")
+    plan = tp.load_named(d, "p")
+    engine.plan_admit(plan, d, engine.World(now=lambda: T0, admit_run=hold("old rule")))
+    with store.transaction(d) as doc:
+        doc["items"]["i0"] = {"state": "done"}
+    (d / "plan.toml").write_text((d / "plan.toml").read_text().replace("old-hook", "new-hook"))
+    plan = tp.load_named(d, "p")
+    assert render.admit_line(plan, store.read(d), T0) == ""
+    t = watch.tick(d, config.load(), lambda: tw._world(tw.FakeCoord(), [])(), oracles_due=False,
+                   notify=False)
+    assert not any("old rule" in x for x in t.changes)
+
+
+def test_go_with_an_override_does_not_run_the_hook(tmp_path, monkeypatch, capsys):
+    probe = hold()
+    cli_plan(tmp_path, monkeypatch, probe)
+    monkeypatch.setattr('zamu.launch.execute', lambda ln, run: {'pane': '%1'})
+    assert cli.main(["launch", "--plan", "p", "a", "--go", "--admit-override", "Daniel said go"]) == 0
+    assert probe.calls == []
 
 
 def test_a_failed_pm_message_leaves_the_hold_news_owed(tmp_path):

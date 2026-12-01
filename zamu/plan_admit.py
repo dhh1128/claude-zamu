@@ -100,6 +100,15 @@ def probe(argv: tuple[str, ...], plan_name: str, plan_dir: Path, timeout: float,
     return reading("unknown", f"admit hook failed (exit {rc})" + (f": {detail}" if detail else ""))
 
 
+def for_plan(argv: tuple[str, ...], reading: dict[str, Any] | None) -> dict[str, Any] | None:
+    """The saved reading if the plan still names the hook that gave it, else None.
+
+    After `admit` is edited, the old hook's answer is not this plan's answer: not for reuse
+    under `until`, not on the board, not in a message to the PM.
+    """
+    return reading if reading and reading.get("argv") == list(argv) else None
+
+
 def held(reading: dict[str, Any] | None) -> bool:
     """Whether launches wait. Could not look holds, as not now does."""
     return bool(reading) and reading.get("verdict") != "admit"

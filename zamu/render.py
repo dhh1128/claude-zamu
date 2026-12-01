@@ -34,7 +34,7 @@ def admit_line(plan: Plan, doc: dict[str, Any], now: dt.datetime) -> str:
 
     A hold whose `until` has passed is not shown: the hook is asked again at the next launch.
     """
-    reading = doc.get("admit")
+    reading = plan_admit.for_plan(plan.admit, doc.get("admit"))
     if not plan.admit or not plan_admit.current(reading, now):
         return ""
     return f"held ({_short(plan_admit.describe(reading), 120)})"
