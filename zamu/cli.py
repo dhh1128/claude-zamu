@@ -429,6 +429,11 @@ def cmd_worker(args) -> int:
             raise ConfigError("`worker retire` needs an id.")
         print(engine.worker_retire(plan, d, world(), args.wid))
         return 0
+    if args.action == "park":
+        if not args.wid:
+            raise ConfigError("`worker park` needs an id.")
+        print(engine.worker_park(plan, d, world(), args.wid))
+        return 0
     engine.refresh_idle_workers(plan, d, world())
     doc = store.read(d)
     ws = doc.get("workers", {})
@@ -757,7 +762,7 @@ def build_parser() -> argparse.ArgumentParser:
     s.set_defaults(func=cmd_show)
     s = sub.add_parser("worker", help="register an agent someone else started, or list workers")
     plan_arg(s)
-    s.add_argument("action", choices=["add", "list", "retire"])
+    s.add_argument("action", choices=["add", "list", "retire", "park"])
     s.add_argument("wid", nargs="?")
     s.add_argument("--engine", default="claude", help="claude, codex, subagent, ...")
     s.add_argument("--session", help="a claude session id, for liveness via session-coord")

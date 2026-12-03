@@ -69,6 +69,8 @@ class Item:
     ask_when: str = ""
     #: Pull requests to watch besides this item's own: one it waits on in another repo, say.
     watch_prs: tuple[str, ...] = ()
+    #: Who merges this item's PR: this plan's worker, or someone outside the plan.
+    merged_by: str = "plan"
 
     @property
     def repos(self) -> tuple[str, ...]:
@@ -110,6 +112,7 @@ class Plan:
     pins: Mapping[str, Pin] = field(default_factory=dict)
     #: Pull requests the PM watches for the whole plan, until each merges or closes.
     watch_prs: tuple[str, ...] = ()
+    merged_by: str = "plan"  # default for items without their own merged_by
     #: The plan's admit hook, an argv run without a shell before any worker starts or
     #: restarts: exit 0 admits, 75 holds, anything else could not look and holds too.
     admit: tuple[str, ...] = ()
@@ -183,6 +186,12 @@ def _prs(v: Any, where: str) -> tuple[str, ...]:
     return prs
 
 
+def _merged_by(v: Any, where: str) -> str:
+    if v not in ("plan", "external"):
+        raise PlanError(f'{where}: merged_by must be "plan" or "external".')
+    return v
+
+
 def _engines(v: Any, where: str) -> str | tuple[str, ...]:
     if isinstance(v, list) and (not v or any(not isinstance(x, str) or not x.strip() for x in v)):
         raise PlanError(f"{where}: engine needs distinct, nonempty names.")
@@ -221,7 +230,8 @@ def parse(text: str, path: Path, name: str | None = None) -> Plan:
     items: dict[str, Item] = {}
     allowed = {"title", "kind", "repo", "topic", "depends_on", "oracle", "brief", "question",
                "due", "estimate", "state", "ref", "base", "engine", "rests_on", "touches",
-               "waiting_on", "nag_after", "ask_when", "tier", "model", "watch_prs"}
+               "waiting_on", "nag_after", "ask_when", "tier", "model", "watch_prs", "merged_by"}
+    default_merger = _merged_by(meta.get("merged_by", "plan"), f"{path} [plan]")
     for iid, d in raw_items.items():
         where = f"item {iid!r}"
         if not ID_RE.match(iid):
@@ -281,6 +291,7 @@ def parse(text: str, path: Path, name: str | None = None) -> Plan:
             nag_after_days=_days(d.get("nag_after"), where),
             ask_when=str(d.get("ask_when", "")).strip(),
             watch_prs=_prs(d.get("watch_prs"), where),
+            merged_by=_merged_by(d.get("merged_by", default_merger), where),
         )
 
     mw = meta.get("max_workers")
@@ -320,6 +331,7 @@ def parse(text: str, path: Path, name: str | None = None) -> Plan:
                 rules=_path(rules, base) if rules else str(base / "rules.md"),
                 owns=tuple(_path(o, base) for o in _strs(meta.get("owns"), f"{path} [plan]", "owns")),
                 pins=pins, watch_prs=_prs(meta.get("watch_prs"), f"{path} [plan]"),
+                merged_by=default_merger,
                 admit=admit, admit_timeout=admit_timeout,
                 depends_on_tools=tuple(_path(t, base) for t in _strs(
                     meta.get("depends_on_tools"), f"{path} [plan]", "depends_on_tools")),
