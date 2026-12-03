@@ -1039,14 +1039,16 @@ def worker_process_owners(plan: Plan, plan_dir: Path, doc: dict[str, Any],
             for key in w.get("claimed_pids", []):
                 claims[key] = identity
             pane = w.get("pane")
-            if status != "live" or not pane:
+            if status == "retired" or not pane:
                 continue
             ident = w.get("token") or w.get("session")
-            if ident and world.pane_has_session(pane, ident) is not True:
+            proof = (world.pane_has_session(pane, ident) if ident
+                     else world.pane_exists(pane))
+            if proof is not True:
                 continue
             root = world.pane_pid(pane)
             if root is not None:
-                panes[root] = identity
+                panes[root] = (plan_name, item, "live")
     return panes, claims
 
 

@@ -120,6 +120,20 @@ def test_current_worker_identity_overrides_an_old_pid_claim():
                          plan_name="plan") == []
 
 
+def test_unknown_worker_or_unreadable_environment_cannot_prove_a_leftover():
+    p = procs.Proc(90, 1, WT + " (deleted)", 10, 1090,
+                   "helper --session-id sid-1", "", 60)
+    previous = {p.key: {"cpu": p.cpu, "since": 0.0}}
+    assert procs.analyse([p], TREES, previous, 3600, 30,
+                         identities={"session:sid-1": ("plan", "a", "unknown")},
+                         plan_name="plan") == []
+    unreadable = procs.Proc(91, 1, WT + " (deleted)", 10, 1091, "helper", "", 60,
+                            environ=None)
+    previous[unreadable.key] = {"cpu": unreadable.cpu, "since": 0.0}
+    assert procs.analyse([unreadable], TREES, previous, 3600, 30,
+                         plan_name="plan") == []
+
+
 def test_cpu_record_carries_since_forward_only_while_cpu_is_still():
     ps = [P(1, WT, cpu=10)]
     r1 = procs.next_cpu_record(ps, {}, 100.0, TREES)
