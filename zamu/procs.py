@@ -57,7 +57,7 @@ class Proc:
     age_minutes: float = 0.0
     rss_bytes: int = 0
     cpu_pct: float = 0.0
-    environ: str = field(default="", repr=False, compare=False)  # transient, never displayed
+    environ: str | None = field(default="", repr=False, compare=False)  # None: could not read
 
     @property
     def deleted(self) -> bool:
@@ -155,26 +155,28 @@ def analyse(procs: Iterable[Proc], trees: Mapping[str, tuple[str, str]],
                 continue
             sid = key[len("session:"):]
             pattern = rf"(?<![\w-]){re.escape(sid)}(?![\w-])"
-            if re.search(pattern, p.cmd) or re.search(pattern, p.environ):
+            if re.search(pattern, p.cmd) or re.search(pattern, p.environ or ""):
                 return identity
         return None
 
-    def worker_identity(p: Proc) -> tuple[str, str, str] | None:
+    def worker_identity(p: Proc) -> tuple[tuple[str, str, str] | None, bool]:
         """Use the closest known worker identity in this process's ancestry."""
         seen = set()
         claim_identity = None
+        unreadable_environment = False
         while p.pid not in seen:
             seen.add(p.pid)
+            unreadable_environment |= p.environ is None
             identity = known.get(worker_id(p)) or session_identity(p) or panes.get(p.pid)
             if identity:
-                return identity
+                return identity, False
             if claim_identity is None:
                 claim_identity = claimed.get(p.key)
             parent = by_pid.get(p.ppid)
             if parent is None:
                 break
             p = parent
-        return claim_identity
+        return claim_identity, unreadable_environment and claim_identity is None
 
     skip = set(own_pids)
     guard = set(protected) if protected is not None else None
@@ -182,10 +184,12 @@ def analyse(procs: Iterable[Proc], trees: Mapping[str, tuple[str, str]],
     for p in ps:
         if p.pid in skip or is_claude_background_shell(p):
             continue
-        identity = worker_identity(p)
+        identity, uncertain = worker_identity(p)
+        if uncertain:
+            continue
         if identity and identity[0] != plan_name:
             continue
-        if identity and identity[2] == "live":
+        if identity and identity[2] in ("live", "unknown", "starting", "parked"):
             continue
         stale_claim = p.key in claimed
         owner = next(((item, st) for root, (item, st) in trees.items() if under(p.path, root)),
@@ -260,7 +264,7 @@ def scan(proc_root: str = "/proc") -> list[Proc] | None:
         try:
             environ = (d / "environ").read_bytes().replace(b"\0", b" ").decode(errors="replace")
         except OSError:
-            environ = ""
+            environ = None
         # comm can contain spaces and parentheses; the fields after the LAST ')' are fixed.
         head, _, rest = stat.rpartition(")")
         f = rest.split()

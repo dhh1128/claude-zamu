@@ -274,6 +274,18 @@ def test_live_worker_pane_and_session_processes_never_become_findings(tmp_path):
     assert engine.reap(plan, tmp_path, Config(), w, False) == []
 
 
+def test_reap_uses_current_pane_proof_even_with_stale_worker_status(tmp_path):
+    plan = _setup(tmp_path)
+    p = Proc(61, 60, WT + " (deleted)", 1, 3, "pytest", "sh", 60)
+    w = _world(T0, [Proc(60, 1, "/", 1, 2, "sh pane", "", 60), p], panes=[60])
+    w.pane_pid = lambda pane: 60
+    with store.transaction(tmp_path) as doc:
+        doc["workers"]["a"]["worker"] = "dead"
+        doc["items"]["a"]["worker"] = "dead"
+        doc["procs"] = {p.key: {"cpu": p.cpu, "since": T0.timestamp() - 3600}}
+    assert engine.reap(plan, tmp_path, Config(), w, False) == []
+
+
 def test_report_claims_detached_pid_until_worker_dies(tmp_path):
     plan = _setup(tmp_path)
     p = Proc(80, 1, "/elsewhere", 10, 800, "cargo test", "", 60)
