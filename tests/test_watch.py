@@ -218,8 +218,8 @@ def test_admission_refusal_holds_launches_and_explains(tmp_path, monkeypatch):
     assert any("launches wait, the box is busy: cpu: tasks waited 70%" in a for a in t.attention)
 
 
-def test_busy_box_is_one_episode_despite_clearings_and_reason_changes(tmp_path):
-    d = _setup(tmp_path, autolaunch=False, items=1)
+def test_busy_box_is_one_episode_despite_reason_changes_and_elapsed_time(tmp_path):
+    d = _setup(tmp_path, autolaunch=True, items=2)
     Path(os.environ["ZAMU_CONFIG"]).write_text('admission = ["headroom"]\n')
     c, ran = FakeCoord(), []
     clock = [T0]
@@ -238,16 +238,172 @@ def test_busy_box_is_one_episode_despite_clearings_and_reason_changes(tmp_path):
     result[0] = (75, "not now: cpu: tasks waited 43%", "")
     assert watch.tick(d, config.load(), world, False).attention == []
     clock[0] += dt.timedelta(hours=1)
-    assert len(watch.tick(d, config.load(), world, False).attention) == 1
-    result[0] = (0, "admit", "")
     assert watch.tick(d, config.load(), world, False).attention == []
+    result[0] = (0, "admit", "")
+    assert watch.tick(d, config.load(), world, False).launched
+    plan = watch.load(d / "plan.toml", "p")
+    engine.mark(plan, d, engine.World(now=lambda: clock[0]), "i0", "done", "finished")
     result[0] = (75, "not now: memory stalled 3%", "")
     assert len(watch.tick(d, config.load(), world, False).attention) == 1
 
 
+def test_busy_page_requires_autolaunch_and_ready_item(tmp_path):
+    d = _setup(tmp_path, autolaunch=False, items=1)
+    Path(os.environ["ZAMU_CONFIG"]).write_text('admission = ["headroom"]\n')
+    c, ran = FakeCoord(), []
+
+    def world():
+        w = _world(c, ran)()
+        inner = w.run
+        w.run = lambda argv: (75, "not now: cpu", "") if argv[0] == "headroom" else inner(argv)
+        return w
+
+    assert watch.tick(d, config.load(), world, False).attention == []
+    (d / "plan.toml").write_text((d / "plan.toml").read_text().replace(
+        "autolaunch = false", "autolaunch = true"))
+    assert any("box is busy" in a for a in watch.tick(d, config.load(), world, False).attention)
+    with store.transaction(d) as doc:
+        doc["items"]["i0"] = {"state": "done"}
+    assert watch.tick(d, config.load(), world, False).attention == []
+
+
+def test_budget_unknown_page_requires_launch_opportunity_and_is_one_episode(tmp_path, monkeypatch):
+    d = _setup(tmp_path, autolaunch=False, items=1)
+    c, ran = FakeCoord(), []
+    Path(os.environ["ZAMU_CONFIG"]).write_text('[budgets.claude]\nprobe = ["quota"]\n')
+    verdict = [2]
+    clock = [T0]
+    monkeypatch.setattr(engine, "prepare", lambda *args, **kwargs: (_ for _ in ()).throw(
+        engine.BusyError("late refusal")))
+
+    def world():
+        w = _world(c, ran)()
+        w.now = lambda: clock[0]
+        inner = w.run
+        w.run = lambda argv: (verdict[0], "{}", "unreadable") if argv[0] == "quota" else inner(argv)
+        return w
+
+    assert not any("budget unknown" in a for a in watch.tick(d, config.load(), world, False).attention)
+    (d / "plan.toml").write_text((d / "plan.toml").read_text().replace(
+        "autolaunch = false", "autolaunch = true"))
+    assert any("budget unknown" in a for a in watch.tick(d, config.load(), world, False).attention)
+    clock[0] += dt.timedelta(minutes=11)
+    assert not any("budget unknown" in a for a in watch.tick(d, config.load(), world, False).attention)
+    verdict[0] = 0
+    clock[0] += dt.timedelta(minutes=11)
+    assert not any("budget unknown" in a for a in watch.tick(d, config.load(), world, False).attention)
+    verdict[0] = 2
+    clock[0] += dt.timedelta(minutes=11)
+    assert any("budget unknown" in a for a in watch.tick(d, config.load(), world, False).attention)
+
+
+def test_budget_wait_page_uses_episode_not_changing_figure(tmp_path, monkeypatch):
+    d = _setup(tmp_path, items=1)
+    cfg = config.Config(budgets={"claude": ("quota",)}, escalate="none",
+                        budget_ask_minutes=1)
+    c, ran = FakeCoord(), []
+    clock = [T0]
+    verdict = [75]
+    figure = ["46%"]
+    monkeypatch.setattr(engine, "prepare", lambda *args, **kwargs: (_ for _ in ()).throw(
+        engine.BusyError("late refusal")))
+
+    def world():
+        w = _world(c, ran)()
+        w.now = lambda: clock[0]
+        inner = w.run
+        w.run = lambda argv: (verdict[0], json.dumps({"figure": figure[0]}), "") \
+            if argv[0] == "quota" else inner(argv)
+        return w
+
+    assert not any("waits for engine budget" in a for a in watch.tick(d, cfg, world, False).attention)
+    clock[0] += dt.timedelta(minutes=2)
+    assert any("waits for engine budget" in a for a in watch.tick(d, cfg, world, False).attention)
+    figure[0] = "47%"
+    clock[0] += dt.timedelta(minutes=11)
+    assert not any("waits for engine budget" in a for a in watch.tick(d, cfg, world, False).attention)
+    verdict[0] = 0
+    clock[0] += dt.timedelta(minutes=11)
+    watch.tick(d, cfg, world, False)
+    verdict[0] = 75
+    clock[0] += dt.timedelta(minutes=11)
+    watch.tick(d, cfg, world, False)
+    clock[0] += dt.timedelta(minutes=2)
+    assert any("waits for engine budget" in a for a in watch.tick(d, cfg, world, False).attention)
+
+
+def test_busy_page_waits_for_plan_admit_hold_to_end(tmp_path):
+    d = _setup(tmp_path, items=1)
+    (d / "plan.toml").write_text((d / "plan.toml").read_text().replace(
+        "autolaunch = true", 'autolaunch = true\nadmit = ["plan-hook"]'))
+    Path(os.environ["ZAMU_CONFIG"]).write_text('admission = ["headroom"]\n')
+    c, ran = FakeCoord(), []
+    held = [True]
+
+    def world():
+        w = _world(c, ran)()
+        w.admit_run = lambda argv, cwd, timeout, env: (75 if held[0] else 0, '{"reason":"hours"}', "")
+        inner = w.run
+        w.run = lambda argv: (75, "not now: cpu", "") if argv[0] == "headroom" else inner(argv)
+        return w
+
+    assert not any("box is busy" in a for a in watch.tick(d, config.load(), world, False).attention)
+    held[0] = False
+    assert any("box is busy" in a for a in watch.tick(d, config.load(), world, False).attention)
+
+
+def test_no_busy_or_budget_page_when_only_build_waits_on_an_ask(tmp_path):
+    d = _setup(tmp_path, items=1)
+    p = d / "plan.toml"
+    p.write_text(p.read_text().replace("[items.i0]\n", '[items.i0]\ndepends_on=["ask"]\n')
+                 + '[items.ask]\ntitle="Choose"\nkind="decision"\nquestion="Proceed?"\n')
+    Path(os.environ["ZAMU_CONFIG"]).write_text(
+        'admission = ["headroom"]\n[budgets.claude]\nprobe = ["quota"]\n')
+    c, ran = FakeCoord(), []
+
+    def world():
+        w = _world(c, ran)()
+        inner = w.run
+        w.run = lambda argv: (75, "not now: cpu", "") if argv[0] == "headroom" else \
+            (2, "{}", "unreadable") if argv[0] == "quota" else inner(argv)
+        return w
+
+    t = watch.tick(d, config.load(), world, False)
+    assert not any("box is busy" in a or "budget unknown" in a for a in t.attention)
+    plan = watch.load(p, "p")
+    assert "claude budget unknown" in watch.render.board(plan, store.read(d), config.load(), T0)
+
+
+def test_new_plan_admit_hold_prevents_due_budget_ask_in_same_tick(tmp_path):
+    d = _setup(tmp_path, items=1)
+    cfg = config.Config(budgets={"claude": ("quota",)}, escalate="none",
+                        budget_ask_minutes=1)
+    c, ran = FakeCoord(), []
+    clock = [T0]
+    held = [True]
+
+    def world():
+        w = _world(c, ran)()
+        w.now = lambda: clock[0]
+        w.admit_run = lambda argv, cwd, timeout, env: (
+            75 if held[0] else 0, '{"reason":"hours"}', "")
+        inner = w.run
+        w.run = lambda argv: (75, '{"figure":"spent"}', "") if argv[0] == "quota" else inner(argv)
+        return w
+
+    watch.tick(d, cfg, world, False)
+    clock[0] += dt.timedelta(minutes=2)
+    p = d / "plan.toml"
+    p.write_text(p.read_text().replace("autolaunch = true", 'autolaunch = true\nadmit = ["plan-hook"]'))
+    assert not any("waits for engine budget" in a for a in watch.tick(d, cfg, world, False).attention)
+    assert not store.read(d)["budget_episode"].get("ask")
+    held[0] = False
+    assert any("waits for engine budget" in a for a in watch.tick(d, cfg, world, False).attention)
+
+
 def test_busy_box_is_not_news_without_a_free_slot(tmp_path, monkeypatch):
     monkeypatch.setenv("ZAMU_MAX_WORKERS", "1")
-    d = _setup(tmp_path, autolaunch=False, items=2)
+    d = _setup(tmp_path, autolaunch=True, items=2)
     plan = watch.load(d / "plan.toml", "p")
     engine.adopt(plan, d, engine.World(now=lambda: T0), "i0", "s1", "%1", "", "")
     Path(os.environ["ZAMU_CONFIG"]).write_text('admission = ["headroom"]\n')
