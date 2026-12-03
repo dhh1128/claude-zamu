@@ -175,7 +175,7 @@ def test_a_live_session_sitting_in_a_deleted_worktree_is_never_reaped(tmp_path):
     assert killed == [] and all(l.startswith("leave") for l in lines)
 
 
-def test_deleted_live_worker_is_info_only_on_its_own_multi_repo_plan(tmp_path, monkeypatch):
+def test_deleted_live_worker_is_absent_on_its_own_multi_repo_plan(tmp_path, monkeypatch):
     plan = _setup(tmp_path)
     monkeypatch.setenv("ZAMU_HOME", str(tmp_path / "state"))
     other_dir = tmp_path / "state" / "plans" / "other"
@@ -195,13 +195,12 @@ def test_deleted_live_worker_is_info_only_on_its_own_multi_repo_plan(tmp_path, m
     assert store.read(tmp_path)["leftovers"] == []
     assert engine.pulse(other, other_dir, Config(), _world(T0, ps))["changes"] == []
     findings = store.read(other_dir)["leftovers"]
-    assert {f["pid"] for f in findings} == {70, 71, 72, 73}
-    assert all(f["item"] == "x" and not f["reapable"] for f in findings)
+    assert findings == []
     summary = render.summary(other, store.read(other_dir), Config(), T0)
     assert not any("worktree" in line or "leftover" in line for line in summary["attention"])
-    assert "x: worktree gone, worker still live" in summary["info"]
+    assert summary["info"] == []
     board = render.board(other, store.read(other_dir), Config(), T0)
-    assert "info:\n  x: worktree gone, worker still live" in board
+    assert "worktree gone" not in board
     assert all("would kill" not in line for line in engine.reap(
         other, other_dir, Config(), _world(T0, ps), False))
     killed = []
@@ -210,7 +209,7 @@ def test_deleted_live_worker_is_info_only_on_its_own_multi_repo_plan(tmp_path, m
     assert killed == []
 
 
-def test_deleted_worker_after_item_done_is_attention(tmp_path):
+def test_deleted_worker_after_retirement_is_attention(tmp_path):
     plan = _setup(tmp_path)
     gone = WT + " (deleted)"
     ps = [Proc(70, 1, gone, 1, 5, "sh -c zamu-worker:s1", "", 60),
@@ -218,6 +217,7 @@ def test_deleted_worker_after_item_done_is_attention(tmp_path):
           Proc(72, 71, gone, 1, 7, "confer-server", "claude", 60)]
     with store.transaction(tmp_path) as doc:
         doc["items"]["a"]["state"] = "done"
+        doc["workers"]["a"]["worker"] = "retired"
         doc["procs"] = {p.key: {"cpu": p.cpu, "since": T0.timestamp() - 3600} for p in ps}
     engine.pulse(plan, tmp_path, Config(), _world(T0, ps))
     summary = render.summary(plan, store.read(tmp_path), Config(), T0)
@@ -235,7 +235,7 @@ def test_orphan_from_live_workers_deleted_worktree_stays_attention(tmp_path):
         doc["procs"] = {p.key: {"cpu": p.cpu, "since": T0.timestamp() - 3600} for p in ps}
     engine.pulse(plan, tmp_path, Config(), _world(T0, ps))
     summary = render.summary(plan, store.read(tmp_path), Config(), T0)
-    assert "a: worktree gone, worker still live" in summary["info"]
+    assert summary["info"] == []
     assert any("leftover" in line and "pids 72" in line for line in summary["attention"])
 
 
@@ -256,3 +256,49 @@ def test_another_plans_worker_child_is_not_our_leftover(tmp_path, monkeypatch):
     engine.pulse(plan, tmp_path, Config(), _world(T0, ps))
     assert store.read(tmp_path)["leftovers"] == []
     assert engine.reap(plan, tmp_path, Config(), _world(T0, ps), False) == []
+
+
+def test_live_worker_pane_and_session_processes_never_become_findings(tmp_path):
+    plan = _setup(tmp_path)
+    gone = WT + " (deleted)"
+    ps = [Proc(60, 1, "/", 1, 2, "sh pane", "", 60),
+          Proc(61, 60, gone, 1, 3, "pytest", "sh", 60),
+          Proc(62, 1, gone, 1, 4, "pytest", "", 60,
+               environ="WORKER_SESSION=s1")]
+    with store.transaction(tmp_path) as doc:
+        doc["procs"] = {p.key: {"cpu": p.cpu, "since": T0.timestamp() - 3600} for p in ps}
+    w = _world(T0, ps, panes=[60])
+    w.pane_pid = lambda pane: 60
+    engine.pulse(plan, tmp_path, Config(), w)
+    assert store.read(tmp_path)["leftovers"] == []
+    assert engine.reap(plan, tmp_path, Config(), w, False) == []
+
+
+def test_report_claims_detached_pid_until_worker_dies(tmp_path):
+    plan = _setup(tmp_path)
+    p = Proc(80, 1, "/elsewhere", 10, 800, "cargo test", "", 60)
+    w = _world(T0, [p], panes=[])
+    engine.report(plan, tmp_path, w, "a", "running", "cargo test continues", claim_pids=[80])
+    assert store.read(tmp_path)["workers"]["a"]["claimed_pids"] == [p.key]
+    engine.pulse(plan, tmp_path, Config(), w)
+    assert store.read(tmp_path)["leftovers"] == []
+    with store.transaction(tmp_path) as doc:
+        doc["workers"]["a"]["worker"] = "retired"
+        doc["items"]["a"].update(worker="dead", state="done")
+    engine.pulse(plan, tmp_path, Config(), w)
+    assert [f["pid"] for f in store.read(tmp_path)["leftovers"]] == [80]
+
+
+def test_claim_pid_requires_a_readable_existing_process(tmp_path):
+    plan = _setup(tmp_path)
+    import pytest
+    with pytest.raises(engine.EngineError, match="could not read"):
+        engine.report(plan, tmp_path, _world(T0, None), "a", "running", "claim", claim_pids=[80])
+    with pytest.raises(engine.EngineError, match="not in the process table"):
+        engine.report(plan, tmp_path, _world(T0, []), "a", "running", "claim", claim_pids=[80])
+
+
+def test_report_cli_accepts_multiple_claimed_pids():
+    args = cli.build_parser().parse_args(["report", "--plan", "p", "a", "running", "tests",
+                                          "--claim-pid", "80", "--claim-pid", "81"])
+    assert args.claim_pids == [80, 81]

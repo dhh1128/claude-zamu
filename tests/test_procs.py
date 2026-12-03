@@ -68,6 +68,58 @@ def test_orphans_of_a_finished_item_are_reapable():
     assert f.item == "b" and f.reapable
 
 
+def test_live_worker_processes_are_absent_even_in_deleted_worktree():
+    gone = WT + " (deleted)"
+    ps = [P(70, gone, ppid=1, cmd="sh -c zamu-worker:sid-1"),
+          P(71, gone, ppid=70, cmd="pytest"),
+          P(72, gone, ppid=1, cmd="helper --session sid-1")]
+    prev = {p.key: {"cpu": p.cpu, "since": 0.0} for p in ps}
+    assert procs.analyse(ps, TREES, prev, 3600, 30,
+                         identities={"sid-1": ("plan", "a", "live"),
+                                     "session:sid-1": ("plan", "a", "live")},
+                         plan_name="plan") == []
+
+
+def test_pane_descendant_is_owned_despite_a_different_cwd():
+    ps = [P(70, "/", ppid=1, cmd="pane shell"),
+          P(71, WT + " (deleted)", ppid=70, cmd="pytest")]
+    prev = {p.key: {"cpu": p.cpu, "since": 0.0} for p in ps}
+    assert procs.analyse(ps, TREES, prev, 3600, 30,
+                         pane_owners={70: ("plan", "a", "live")},
+                         plan_name="plan") == []
+
+
+def test_session_id_in_environment_owns_process():
+    p = procs.Proc(71, 1, WT + " (deleted)", 10, 1071, "pytest", "", 60,
+                   environ="WORKER_SESSION=sid-1")
+    assert procs.analyse([p], TREES, {p.key: {"cpu": p.cpu, "since": 0.0}},
+                         3600, 30, identities={"session:sid-1": ("plan", "a", "live")},
+                         plan_name="plan") == []
+
+
+def test_claimed_detached_process_returns_when_worker_dies_and_pid_reuse_does_not_match():
+    p = P(80, "/elsewhere", ppid=1)
+    previous = {p.key: {"cpu": p.cpu, "since": 0.0}}
+    claim = {p.key: ("plan", "a", "live")}
+    assert procs.analyse([p], TREES, previous, 3600, 30, claims=claim,
+                         plan_name="plan") == []
+    claim[p.key] = ("plan", "a", "dead")
+    found = procs.analyse([p], TREES, previous, 3600, 30, claims=claim,
+                          plan_name="plan")
+    assert [f.proc.pid for f in found] == [80]
+    reused = procs.Proc(80, 1, "/elsewhere", 10, p.start + 1, "pytest", "", 60)
+    assert procs.analyse([reused], TREES, previous, 3600, 30, claims=claim,
+                         plan_name="plan") == []
+
+
+def test_current_worker_identity_overrides_an_old_pid_claim():
+    p = P(80, WT + " (deleted)", ppid=1, cmd="sh -c zamu-worker:new-worker")
+    old_claim = {p.key: ("plan", "a", "retired")}
+    assert procs.analyse([p], TREES, {}, 3600, 30, claims=old_claim,
+                         identities={"new-worker": ("plan", "b", "live")},
+                         plan_name="plan") == []
+
+
 def test_cpu_record_carries_since_forward_only_while_cpu_is_still():
     ps = [P(1, WT, cpu=10)]
     r1 = procs.next_cpu_record(ps, {}, 100.0, TREES)

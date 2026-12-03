@@ -203,4 +203,6 @@ You were started with a prompt naming your plan and item. Read the briefs it nam
 - `waiting` when you pause: name what is needed, and add `--on <file path>` when a peer is editing a file, `--on <A- or Q- ask id>` when an open ask must close, or `--on pm` when the PM has queued your branch to land. Use `--on file:READY` for a missing extensionless file and `--on ask:Q-ABCD` when an explicit ask spelling helps. Without `--on`, the board treats the wait as Daniel's decision. A changed file or closed ask produces one pulse notice for the PM to tell you to resume;
 - `stuck` with what you need, when you cannot go on for any other reason.
 
+When you intentionally detach a process, add `--claim-pid <pid>` to your next command report while that pid is still running. You may repeat the option. zamu exempts the exact process while your worker is live and reports it if it outlives you.
+
 One line each. The PM reads them every wake, and a paragraph costs it context every time.

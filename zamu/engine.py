@@ -1011,11 +1011,43 @@ def worker_identities(plan: Plan, plan_dir: Path, doc: dict[str, Any],
     for d in dirs:
         state = doc if d == plan_dir else store.read(d)
         for iid, rec in state.get("items", {}).items():
+            w = state.get("workers", {}).get(rec.get("wid") or iid, {})
+            status = w.get("worker") or rec.get("worker") or "unknown"
             for ident in (rec.get("session"), rec.get("token"), rec.get("wid")):
                 if ident:
-                    status = sts.get(iid, "") if d == plan_dir else rec.get("state", "")
                     result[ident] = (plan.name if d == plan_dir else d.name, iid, status)
+            if rec.get("session"):
+                result[f"session:{rec['session']}"] = (plan.name if d == plan_dir else d.name,
+                                                       iid, status)
     return result
+
+
+def worker_process_owners(plan: Plan, plan_dir: Path, doc: dict[str, Any],
+                          sts: dict[str, str], world: World) -> tuple[dict, dict]:
+    """Pane roots and exact pid:start claims from registered workers in all known plans."""
+    from . import config
+    panes, claims = {}, {}
+    dirs = [plan_dir] + [config.plans_dir() / n for n in config.known_plans()
+                         if (config.plans_dir() / n).resolve() != plan_dir.resolve()]
+    for d in dirs:
+        state = doc if d == plan_dir else store.read(d)
+        plan_name = plan.name if d == plan_dir else d.name
+        for wid, w in state.get("workers", {}).items():
+            item = next((i for i in w.get("items", []) if i in state.get("items", {})), "")
+            status = w.get("worker", "unknown")
+            identity = (plan_name, item, status)
+            for key in w.get("claimed_pids", []):
+                claims[key] = identity
+            pane = w.get("pane")
+            if status != "live" or not pane:
+                continue
+            ident = w.get("token") or w.get("session")
+            if ident and world.pane_has_session(pane, ident) is not True:
+                continue
+            root = world.pane_pid(pane)
+            if root is not None:
+                panes[root] = identity
+    return panes, claims
 
 
 def _leftovers(plan: Plan, plan_dir: Path, doc: dict[str, Any], sts: dict[str, str], cfg: Config,
@@ -1026,11 +1058,12 @@ def _leftovers(plan: Plan, plan_dir: Path, doc: dict[str, Any], sts: dict[str, s
     t = trees(plan, doc, sts)
     epoch = now.timestamp()
     roots = world.pane_pids()
+    pane_owners, claims = worker_process_owners(plan, plan_dir, doc, sts, world)
     found = procs_mod.analyse(ps, t, doc.get("procs", {}), epoch, cfg.idle_minutes,
                               own_pids=(os.getpid(),),
                               protected=None if roots is None else procs_mod.protected_pids(ps, roots),
                               identities=worker_identities(plan, plan_dir, doc, sts),
-                              plan_name=plan.name)
+                              plan_name=plan.name, pane_owners=pane_owners, claims=claims)
     doc["procs"] = procs_mod.next_cpu_record(ps, doc.get("procs", {}), epoch, t)
     before = {f["key"] for f in doc.get("leftovers", [])}
     doc["leftovers"] = [{"key": f.proc.key, "pid": f.proc.pid, "item": f.item,
@@ -1038,7 +1071,7 @@ def _leftovers(plan: Plan, plan_dir: Path, doc: dict[str, Any], sts: dict[str, s
                          "reapable": f.reapable} for f in found]
     new = [f for f in found if f.proc.key not in before]
     return [f"leftover pid {f.proc.pid} ({f.item or 'no item'}): {', '.join(f.why)}"
-            for f in new if "live worker in a deleted worktree" not in f.why]
+            for f in new]
 
 
 def _quiet_panes(plan: Plan, doc: dict[str, Any], sts: dict[str, str], world: World,
@@ -2205,7 +2238,7 @@ def _message_pm(pm: dict[str, Any], world: World, plan_name: str,
 
 
 def report(plan: Plan, plan_dir: Path, world: World, iid: str, state: str, line: str,
-           evidence: str = "", on: str = "") -> str:
+           evidence: str = "", on: str = "", claim_pids: list[int] | None = None) -> str:
     """A worker's word. `done` is checked against the oracle and is not believed alone."""
     if iid not in plan.items:
         raise EngineError(f"no item {iid!r} in plan {plan.name!r}.")
@@ -2213,6 +2246,19 @@ def report(plan: Plan, plan_dir: Path, world: World, iid: str, state: str, line:
         raise EngineError(f"report state must be one of {list(REPORT_STATES)}.")
     if on and state != "waiting":
         raise EngineError("--on is only valid for a waiting report")
+    claim_pids = claim_pids or []
+    if any(pid <= 0 for pid in claim_pids):
+        raise EngineError("--claim-pid needs a positive process id")
+    claim_keys = []
+    if claim_pids:
+        ps = world.scan()
+        if ps is None:
+            raise EngineError("could not read the process table; no pid claimed")
+        by_pid = {p.pid: p for p in ps}
+        for pid in claim_pids:
+            if pid not in by_pid:
+                raise EngineError(f"pid {pid} is not in the process table; no pid claimed")
+            claim_keys.append(by_pid[pid].key)
     it = plan.items[iid]
     now = world.now()
     target = _wait_target(on, world.cwd(), it.repo, world) if on else None
@@ -2221,6 +2267,16 @@ def report(plan: Plan, plan_dir: Path, world: World, iid: str, state: str, line:
         cwd = it.repo if it.repo and Path(it.repo).is_dir() else str(plan_dir)
         verdict = oracles.check(it.oracle, cwd, world.oracle_run)
     with store.transaction(plan_dir) as doc:
+        if claim_keys:
+            rec = _rec(doc, iid)
+            wid = rec.get("wid") or iid
+            worker = doc.get("workers", {}).get(wid)
+            if not worker or iid not in worker.get("items", []) or worker.get("worker") in ("dead", "retired"):
+                raise EngineError(f"{iid} has no active registered worker to claim a pid")
+            owned = worker.setdefault("claimed_pids", [])
+            for key in claim_keys:
+                if key not in owned:
+                    owned.append(key)
         outcome = _apply_report(plan, plan_dir, doc, iid, state, line, now, verdict, evidence,
                                 world.pane(), target)
         pm = dict(doc.get("pm", {}))
@@ -2433,11 +2489,12 @@ def reap(plan: Plan, plan_dir: Path, cfg: Config, world: World, go: bool,
     doc = store.read(plan_dir)
     sts = graph.states(plan, doc)
     roots = world.pane_pids()
+    pane_owners, claims = worker_process_owners(plan, plan_dir, doc, sts, world)
     found = procs_mod.analyse(ps, trees(plan, doc, sts), doc.get("procs", {}),
                               world.now().timestamp(), cfg.idle_minutes, own_pids=(os.getpid(),),
                               protected=None if roots is None else procs_mod.protected_pids(ps, roots),
                               identities=worker_identities(plan, plan_dir, doc, sts),
-                              plan_name=plan.name)
+                              plan_name=plan.name, pane_owners=pane_owners, claims=claims)
     out = []
     for f in found:
         line = (f"pid {f.proc.pid} [{f.item or 'no item'}] {', '.join(f.why)}: "

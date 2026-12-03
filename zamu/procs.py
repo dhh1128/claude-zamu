@@ -38,7 +38,7 @@ import os
 import re
 import signal
 import time
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Iterable, Mapping
 
@@ -57,6 +57,7 @@ class Proc:
     age_minutes: float = 0.0
     rss_bytes: int = 0
     cpu_pct: float = 0.0
+    environ: str = field(default="", repr=False, compare=False)  # transient, never displayed
 
     @property
     def deleted(self) -> bool:
@@ -131,7 +132,9 @@ def analyse(procs: Iterable[Proc], trees: Mapping[str, tuple[str, str]],
             previous: Mapping[str, dict], now: float, idle_minutes: float,
             own_pids: Iterable[int] = (), protected: Iterable[int] | None = None,
             identities: Mapping[str, tuple[str, str, str]] | None = None,
-            plan_name: str = "") -> list[Finding]:
+            plan_name: str = "",
+            pane_owners: Mapping[int, tuple[str, str, str]] | None = None,
+            claims: Mapping[str, tuple[str, str, str]] | None = None) -> list[Finding]:
     """Find aged idle processes with orphaned or deleted worktrees.
 
     `protected` is `protected_pids(...)`; None means the panes could not be listed, and then
@@ -141,20 +144,37 @@ def analyse(procs: Iterable[Proc], trees: Mapping[str, tuple[str, str]],
     ps = list(procs)
     by_pid = {p.pid: p for p in ps}
     known = identities or {}
+    panes = pane_owners or {}
+    claimed = claims or {}
+
+    def session_identity(p: Proc) -> tuple[str, str, str] | None:
+        # Only session ids get a loose argv/environment match. Worker ids may be short words
+        # and are recognized only in their explicit zamu-worker token.
+        for key, identity in known.items():
+            if not key.startswith("session:"):
+                continue
+            sid = key[len("session:"):]
+            pattern = rf"(?<![\w-]){re.escape(sid)}(?![\w-])"
+            if re.search(pattern, p.cmd) or re.search(pattern, p.environ):
+                return identity
+        return None
 
     def worker_identity(p: Proc) -> tuple[str, str, str] | None:
         """Use the closest known worker identity in this process's ancestry."""
         seen = set()
+        claim_identity = None
         while p.pid not in seen:
             seen.add(p.pid)
-            identity = known.get(worker_id(p))
+            identity = known.get(worker_id(p)) or session_identity(p) or panes.get(p.pid)
             if identity:
                 return identity
+            if claim_identity is None:
+                claim_identity = claimed.get(p.key)
             parent = by_pid.get(p.ppid)
             if parent is None:
                 break
             p = parent
-        return None
+        return claim_identity
 
     skip = set(own_pids)
     guard = set(protected) if protected is not None else None
@@ -165,24 +185,26 @@ def analyse(procs: Iterable[Proc], trees: Mapping[str, tuple[str, str]],
         identity = worker_identity(p)
         if identity and identity[0] != plan_name:
             continue
+        if identity and identity[2] == "live":
+            continue
+        stale_claim = p.key in claimed
         owner = next(((item, st) for root, (item, st) in trees.items() if under(p.path, root)),
                      None)
         if identity:
             owner = identity[1], identity[2]
         in_worktrees = "/.worktrees/" in p.path + "/"
-        if owner is None and not (p.deleted and in_worktrees):
+        if owner is None and not (p.deleted and in_worktrees) and not stale_claim:
             continue
-        live_worker = bool(identity and identity[2] in ("running", "review"))
         prev = previous.get(p.key)
         idle = prev and prev.get("cpu") == p.cpu and now - prev.get("since", now) >= idle_minutes * 60
-        if not (p.deleted and live_worker) and (p.age_minutes < idle_minutes or not idle):
+        if not stale_claim and (p.age_minutes < idle_minutes or not idle):
             continue
         why = []
-        if p.deleted and live_worker:
-            why.append("live worker in a deleted worktree")
-        elif p.deleted:
+        if stale_claim:
+            why.append("its claiming worker is gone")
+        if p.deleted:
             why.append("its directory was deleted")
-        if p.orphan and owner is not None and not live_worker:
+        if p.orphan and owner is not None:
             why.append("orphaned")
         if not why:
             continue
@@ -190,7 +212,7 @@ def analyse(procs: Iterable[Proc], trees: Mapping[str, tuple[str, str]],
             why.append(f"idle {int((now - prev['since']) // 60)}m")
         item, st = owner if owner else ("", "")
         reapable = (guard is not None and p.pid not in guard and p.orphan and not is_claude(p)
-                    and not live_worker and (p.deleted or st in ("done", "abandoned")))
+                    and (p.deleted or st in ("done", "abandoned", "dead", "retired")))
         out.append(Finding(p, item, tuple(why), reapable))
     return out
 
@@ -235,18 +257,22 @@ def scan(proc_root: str = "/proc") -> list[Proc] | None:
             rss_pages = int((d / "statm").read_text().split()[1])
         except (OSError, ValueError, IndexError):
             continue  # gone, or another user's: not ours to judge
+        try:
+            environ = (d / "environ").read_bytes().replace(b"\0", b" ").decode(errors="replace")
+        except OSError:
+            environ = ""
         # comm can contain spaces and parentheses; the fields after the LAST ')' are fixed.
         head, _, rest = stat.rpartition(")")
         f = rest.split()
         try:
             raw[int(d.name)] = (int(f[1]), cwd, int(f[11]) + int(f[12]), int(f[19]), cmd,
-                                head.partition("(")[2], rss_pages * os.sysconf("SC_PAGE_SIZE"))
+                                head.partition("(")[2], rss_pages * os.sysconf("SC_PAGE_SIZE"), environ)
         except (IndexError, ValueError):
             continue
     return [Proc(pid, ppid, cwd, cpu, start, cmd, raw.get(ppid, (0, "", 0, 0, "", "", 0))[5],
                  max(0.0, (uptime - start / ticks) / 60), rss,
-                 round(100 * cpu / max(uptime * ticks - start, 1), 1))
-            for pid, (ppid, cwd, cpu, start, cmd, _comm, rss) in raw.items()]
+                 round(100 * cpu / max(uptime * ticks - start, 1), 1), environ)
+            for pid, (ppid, cwd, cpu, start, cmd, _comm, rss, environ) in raw.items()]
 
 
 def sample_cpu(interval: float = 0.15) -> list[Proc] | None:
