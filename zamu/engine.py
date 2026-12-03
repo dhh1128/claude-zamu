@@ -230,7 +230,8 @@ def _only_reporter_in_tree(tree: list[procs_mod.Proc], reporter_pid: int | None)
 
 def park_due(plan: Plan, plan_dir: Path, cfg: Config, world: World, *,
              force_review: set[str] | None = None, only: set[str] | None = None,
-             reporter_pid: int | None = None) -> list[str]:
+             reporter_pid: int | None = None,
+             companions: set[str] | None = None) -> list[str]:
     """Park proved idle windows after a blocked report or sustained quiet pane and CPU."""
     now = world.now()
     changes = []
@@ -242,6 +243,8 @@ def park_due(plan: Plan, plan_dir: Path, cfg: Config, world: World, *,
             if only is not None and iid not in only:
                 continue
             rec = doc.get("items", {}).get(iid, {})
+            if iid in (force_review or set()) and graph.states(plan, doc)[iid] != "review":
+                continue
             force = (graph.states(plan, doc)[iid] == "review" and
                      (it.merged_by == "external" or iid in (force_review or set())))
             if graph.states(plan, doc)[iid] in graph.ACTIVE and not rec.get("ours"):
@@ -260,6 +263,22 @@ def park_due(plan: Plan, plan_dir: Path, cfg: Config, world: World, *,
             pane = rec["pane"]
             identity = rec.get("token") or rec.get("session")
             if not identity or world.pane_has_session(pane, identity) is not True:
+                continue
+            siblings = companions or set()
+            if companions is not None:
+                worker = doc.get("workers", {}).get(rec.get("wid"), {})
+                current = {other for other in worker.get("items", [])
+                           if graph.states(plan, doc).get(other) in graph.ACTIVE}
+                if current != {iid, *siblings}:
+                    continue
+            if siblings and any(
+                graph.states(plan, doc).get(other) not in graph.ACTIVE or
+                (graph.states(plan, doc)[other] == "running" and
+                 not (doc["items"][other].get("waiting") or doc["items"][other].get("stuck"))) or
+                any(doc["items"][other].get(key) != rec.get(key)
+                    for key in ("wid", "pane", "worktree", "session", "token", "engine", "ours"))
+                for other in siblings
+            ):
                 continue
             if not scanned:
                 processes = world.scan()
@@ -300,8 +319,8 @@ def park_due(plan: Plan, plan_dir: Path, cfg: Config, world: World, *,
                 rec["park_refusal"] = "no proven resumable conversation; keep the worker live"
                 continue
             rec.pop("park_refusal", None)
-            locked = (world.merge_locked or world.coord.merge_locked)(it.repo)
-            if locked is not False:
+            locked = (world.merge_locked or world.coord.merge_locked)(it.repo) if not force else False
+            if not force and locked is not False:
                 continue
             try:
                 rc, out, _err = world.run(["git", "-C", rec["worktree"], "status", "--porcelain",
@@ -349,6 +368,27 @@ def park_due(plan: Plan, plan_dir: Path, cfg: Config, world: World, *,
             rec["pane"] = ""
             changes.append(f"{iid} parked: {reason}")
             _event(plan_dir, now, iid, "park", reason=reason, asks=asks, dirty=dirty)
+            for other in sorted(siblings):
+                sibling = doc["items"][other]
+                prior = graph.states(plan, doc)[other]
+                sibling_reason = sibling.get("waiting") or sibling.get("stuck") or "PR review"
+                sibling_asks = sorted(set(ASK_IDS.findall(sibling_reason)))
+                sibling_open = world.coord.open_asks(plan.items[other].repo) if sibling_asks else None
+                sibling["parked"] = dict(rec["parked"], reason=sibling_reason,
+                                         asks=sibling_asks,
+                                         asks_seen=sorted(set(sibling_asks) & sibling_open)
+                                         if sibling_open is not None else [],
+                                         prior_state=prior,
+                                         last_report=sibling.get("last_report", ""),
+                                         last_line=sibling.get("last_line", ""),
+                                         quote=sibling.get("pane_quote", ""),
+                                         wait_since=sibling.get("last_report") or wait_since)
+                sibling["state"] = "parked"
+                sibling["worker"] = "parked"
+                sibling["pane"] = ""
+                changes.append(f"{other} parked: {sibling_reason}")
+                _event(plan_dir, now, other, "park", reason=sibling_reason,
+                       asks=sibling_asks, dirty=dirty)
         store.write(plan_dir, doc)
     return changes
 
@@ -1794,18 +1834,22 @@ def _regenerable(path: str) -> bool:
 
 
 def worker_park(plan: Plan, plan_dir: Path, world: World, wid: str) -> str:
-    """Park one worker in review, preserving its worktree and resumable conversation."""
+    """Park a worker whose items are in review or blocked, keeping its conversation."""
     doc = store.read(plan_dir)
     worker = doc.get("workers", {}).get(wid)
     if worker is None:
         raise EngineError(f"no worker {wid!r} in plan {plan.name!r}.")
     sts = graph.states(plan, doc)
     active = [iid for iid in worker.get("items", []) if sts.get(iid) in graph.ACTIVE]
-    if len(active) != 1 or sts[active[0]] != "review":
-        raise EngineError(f"worker {wid} must have exactly one item in review to park; "
-                          "a running worker keeps its slot.")
-    iid = active[0]
-    changes = park_due(plan, plan_dir, Config(), world, force_review={iid}, only={iid})
+    review = [iid for iid in active if sts[iid] == "review"]
+    midwork = [iid for iid in active if sts[iid] == "running" and
+               not (doc["items"][iid].get("waiting") or doc["items"][iid].get("stuck"))]
+    if not review or midwork:
+        raise EngineError(f"worker {wid} needs an item in review and no running mid-work "
+                          "items to park.")
+    iid = review[0]
+    changes = park_due(plan, plan_dir, Config(), world, force_review={iid}, only={iid},
+                       companions=set(active) - {iid})
     if not changes:
         reason = store.read(plan_dir)["items"].get(iid, {}).get("park_refusal", "")
         raise EngineError(f"worker {wid} could not be parked safely"
