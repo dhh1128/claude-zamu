@@ -483,7 +483,8 @@ def cmd_rules(args) -> int:
 def cmd_report(args) -> int:
     plan, d = _load(args)
     print(engine.report(plan, d, world(), args.item, args.state, args.line,
-                        evidence=args.evidence or "", on=args.on or ""))
+                        evidence=args.evidence or "", on=args.on or "",
+                        claim_pids=args.claim_pids))
     return 0
 
 
@@ -715,6 +716,8 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("line")
     s.add_argument("--evidence", help="where the proof lives: a path, a URL, a run id")
     s.add_argument("--on", help="waiting target: file path, ask id, pm, file:<path>, or ask:<id>")
+    s.add_argument("--claim-pid", dest="claim_pids", type=int, action="append", default=[],
+                   metavar="PID", help="claim a detached process for this worker (repeatable)")
     s.set_defaults(func=cmd_report)
     s = sub.add_parser("tell", help="message a recorded worker through session-coord")
     plan_arg(s)

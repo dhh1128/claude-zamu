@@ -99,16 +99,14 @@ def summary(plan: Plan, doc: dict[str, Any], cfg: Config, now: dt.datetime) -> d
                     line += (f"; last visible: {quote}" if quote.startswith("(unsent input: ")
                              else f'; last visible: "{quote}"')
                 attention.append(line)
-    by_item: dict[tuple[str, bool], list[dict]] = {}
+    by_item: dict[str, list[dict]] = {}
     for f in doc.get("leftovers", []):
-        live_deleted = "live worker in a deleted worktree" in f["why"]
-        by_item.setdefault((f.get("item", ""), live_deleted), []).append(f)
-    for (item, live_deleted), fs in by_item.items():
+        if "live worker in a deleted worktree" in f["why"]:
+            continue  # old persisted findings disappear from the board before the next pulse
+        by_item.setdefault(f.get("item", ""), []).append(f)
+    for item, fs in by_item.items():
         pids = " ".join(str(f["pid"]) for f in fs[:6]) + (" …" if len(fs) > 6 else "")
         why = sorted({w for f in fs for w in f["why"]})
-        if live_deleted:
-            info.append(f"{item}: worktree gone, worker still live")
-            continue
         who = (f"{item}: tell its worker to kill them" if item and not all(f["reapable"] for f in fs)
                else f"{item or 'deleted worktrees'}: `zamu reap --go` kills them")
         attention.append(f"{len(fs)} leftover process{'es' if len(fs) > 1 else ''} "
