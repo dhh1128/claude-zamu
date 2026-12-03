@@ -1086,7 +1086,8 @@ def _budget_episode(plan: Plan, plan_dir: Path, doc: dict[str, Any], cfg: Config
         episode["reset"] = _iso(earliest)
     due = any((now - _parse(item_since[iid])).total_seconds() >= cfg.budget_ask_minutes * 60
               for iid in waiting)
-    if episode.get("ask") or not due:
+    if (episode.get("ask") or not due or not plan.autolaunch or
+            (plan.admit and admit_mod.held(admit_mod.for_plan(plan.admit, doc.get("admit"))))):
         return []
     def figure(e: str) -> str:
         data = readings[e].get("data", {})
@@ -1116,7 +1117,7 @@ def _budget_episode(plan: Plan, plan_dir: Path, doc: dict[str, Any], cfg: Config
         _event(plan_dir, now, "", "budget_escalate", tag=tag, repo=repo)
         return [f"budget trade-off escalated as {tag}"]
     episode["error"] = note
-    return [f"budget escalation failed: {note}"]
+    return []  # the watcher pages from the saved error, so failed delivery remains owed
 
 
 def _escalate(plan: Plan, plan_dir: Path, doc: dict[str, Any], sts: dict[str, str],
