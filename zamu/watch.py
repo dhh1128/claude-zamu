@@ -12,8 +12,8 @@ So the watcher does the mechanical part and the PM does the judgement. Each all-
 - allocate free slots across autolaunch plans, serving reserves and priorities first;
 - turn the board's attention lines into stable keys, and message the PM through session-coord
   only about what is new since the last message: launches, items that changed state, and new
-  attention. Busy admission has an episode key: it repeats only after an admission succeeds
-  or an hour has passed.
+  attention. Busy admission and unknown budgets have episode keys that clear only when the
+  underlying reading clears.
 
 Run it as a systemd user service (`zamu service install`), one watcher for the whole box, or
 from a PM session as a background task with `--exit-on-news`, in which case it prints the news
@@ -35,14 +35,14 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable
 
-from . import config, engine, graph, plan_admit, render, store
+from . import budgets, config, engine, graph, plan_admit, render, store
 from .launch import LaunchError
 from .plan import PlanError, load
 
 DIGITS = re.compile(r"\d+")
 PR_TAIL = re.compile(r"; (worker told|tell [^;]*|`zamu prs --ack [^`]*` once handled)$")
 BUSY_LINE = "launches wait, the box is busy: "
-BUSY_REPEAT = dt.timedelta(hours=1)
+UNKNOWN_BUDGET = re.compile(r"^(.+) budget unknown: ")
 
 
 def key(line: str) -> str:
@@ -62,6 +62,30 @@ def _report_wait(line: str, doc: dict[str, Any]) -> bool:
     """The report notice has already delivered this waiting line to the PM."""
     iid, sep, rest = line.partition(": waiting on ")
     return bool(sep and rest and doc.get("items", {}).get(iid, {}).get("waiting"))
+
+
+def _launch_choices(plan, doc: dict[str, Any], cfg: config.Config) -> list[tuple[str, str]]:
+    """Ready items with a free slot and an engine that would launch without box pressure."""
+    if not plan.autolaunch or (plan.admit and plan_admit.held(
+            plan_admit.for_plan(plan.admit, doc.get("admit")))):
+        return []
+    used, cap = engine.slots(plan, doc, cfg)
+    if used >= cap:
+        return []
+    readings = budgets.read() if cfg.budgets else {}
+    if readings is None:
+        readings = {name: {"verdict": "unknown"} for name in cfg.budgets}
+    load = engine.engine_load(plan, doc)
+    choices = []
+    for iid in graph.launchable(plan, graph.states(plan, doc)):
+        selected, _ = engine._choose(plan.items[iid], cfg, load, readings)
+        if selected:
+            try:
+                cfg.model_for(selected, plan.items[iid].tier, plan.items[iid].model)
+            except config.ConfigError:
+                continue
+            choices.append((iid, selected))
+    return choices
 
 
 @dataclass
@@ -120,6 +144,10 @@ def tick(plan_dir: Path, cfg: config.Config, base_world: Callable[[], engine.Wor
         return t
     t = Tick(plan.name)
     w = world_for(store.read(plan_dir), cfg, base_world)
+    # The budget trade-off check runs during pulse. Give it this tick's plan-admit reading
+    # first, so a newly held plan cannot file an ask before launch checks its hook.
+    if plan.autolaunch:
+        engine.admit_holds(plan, plan_dir, w)
     pulsed = engine.pulse(plan, plan_dir, cfg, w, oracles_due=oracles_due,
                           notify_parks=False, notify_reports=False)
     t.changes += pulsed["changes"]
@@ -191,7 +219,10 @@ def finish_tick(t: Tick, plan, plan_dir: Path, cfg: config.Config,
         watch_state = doc.setdefault("watch", {})
         seen = set(watch_state.get("notified", []))
         current = {key(a): a for a in lines
-                   if not a.startswith(BUSY_LINE) and not _report_wait(a, doc)}
+                   if not a.startswith(BUSY_LINE) and not UNKNOWN_BUDGET.match(a)
+                   and not _report_wait(a, doc)
+                   and not a.startswith("budget escalation failed:")
+                   and "waits for engine budget:" not in a}
         queues = graph.contention(plan, graph.states(plan, doc))
         old_members = watch_state.get("merge_members", {})
         t.attention = []
@@ -206,13 +237,42 @@ def finish_tick(t: Tick, plan, plan_dir: Path, cfg: config.Config,
                 t.attention.append(a)
         watch_state["notified"] = sorted(current)
         watch_state["merge_members"] = queues
+        choices = _launch_choices(plan, doc, cfg)
         if t.launched or doc.get("admission", {}).get("ok") is True:
             watch_state.pop("busy_notified_at", None)
         busy = next((a for a in lines if a.startswith(BUSY_LINE)), None)
-        last = engine._parse(watch_state.get("busy_notified_at", ""))
-        if busy and (last is None or now - last >= BUSY_REPEAT):
+        pages_before = {"busy": watch_state.get("busy_notified_at"),
+                        "budget": list(watch_state.get("budget_unknown_told", [])),
+                        "tradeoff": watch_state.get("budget_page_episode"),
+                        "budget_error": watch_state.get("budget_error_episode")}
+        if busy and choices and not t.launched and not watch_state.get("busy_notified_at"):
             t.attention.append(busy)
             watch_state["busy_notified_at"] = engine._iso(now)
+        unknown = {m.group(1): a for a in lines if (m := UNKNOWN_BUDGET.match(a))}
+        told = set(watch_state.get("budget_unknown_told", [])) & set(unknown)
+        if doc.get("admission", {}).get("ok") is not False:
+            for _, selected in choices:
+                if selected in unknown and selected not in told:
+                    t.attention.append(unknown[selected])
+                    told.add(selected)
+        if told:
+            watch_state["budget_unknown_told"] = sorted(told)
+        else:
+            watch_state.pop("budget_unknown_told", None)
+        episode = doc.get("budget_episode", {})
+        budget_page = next((a for a in lines if "waits for engine budget:" in a), None)
+        budget_error = next((a for a in lines if a.startswith("budget escalation failed:")), None)
+        if (budget_page and plan.autolaunch and not (plan.admit and plan_admit.held(
+                plan_admit.for_plan(plan.admit, doc.get("admit")))) and
+                doc.get("admission", {}).get("ok") is not False and
+                watch_state.get("budget_page_episode") != episode.get("number", 0)):
+            t.attention.append(budget_page)
+            watch_state["budget_page_episode"] = episode.get("number", 0)
+        if (budget_error and plan.autolaunch and not (plan.admit and plan_admit.held(
+                plan_admit.for_plan(plan.admit, doc.get("admit")))) and
+                watch_state.get("budget_error_episode") != episode.get("number", 0)):
+            t.attention.append(budget_error)
+            watch_state["budget_error_episode"] = episode.get("number", 0)
         admit_told_before = watch_state.get("admit_told")
         _admit_transition(t, plan, doc, watch_state)
         doc["watch"]["last_tick"] = engine._iso(now)
@@ -224,6 +284,22 @@ def finish_tick(t: Tick, plan, plan_dir: Path, cfg: config.Config,
             # Unsaid, so still owed: the next tick says the admit transition again.
             with store.transaction(plan_dir) as doc:
                 ws = doc.setdefault("watch", {})
+                if pages_before["busy"] is None:
+                    ws.pop("busy_notified_at", None)
+                else:
+                    ws["busy_notified_at"] = pages_before["busy"]
+                if pages_before["budget"]:
+                    ws["budget_unknown_told"] = pages_before["budget"]
+                else:
+                    ws.pop("budget_unknown_told", None)
+                if pages_before["tradeoff"] is None:
+                    ws.pop("budget_page_episode", None)
+                else:
+                    ws["budget_page_episode"] = pages_before["tradeoff"]
+                if pages_before["budget_error"] is None:
+                    ws.pop("budget_error_episode", None)
+                else:
+                    ws["budget_error_episode"] = pages_before["budget_error"]
                 if admit_told_before is None:
                     ws.pop("admit_told", None)
                 else:

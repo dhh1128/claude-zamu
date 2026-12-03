@@ -15,7 +15,7 @@ NOW = dt.datetime(2026, 10, 14, 12, tzinfo=dt.timezone.utc)
 
 
 def setup(tmp_path):
-    plan = parse('[items.a]\ntitle="A"\nkind="build"\nrepo="/r"\n'
+    plan = parse('[plan]\nautolaunch=true\n[items.a]\ntitle="A"\nkind="build"\nrepo="/r"\n'
                  'oracle="manual"\nengine=["codex", "claude"]\n',
                  tmp_path / 'plan.toml')
     cfg = Config(engines={'codex': ('codex',), 'claude': ('claude',)},
@@ -203,6 +203,36 @@ def test_budget_tradeoff_is_one_ask_until_admission_returns(tmp_path):
     assert len(asks) == 2 and asks[0][0] != asks[1][0]
 
 
+def test_budget_tradeoff_waits_for_autolaunch_and_plan_admit(tmp_path):
+    plan, cfg = setup(tmp_path)
+    asks = []
+
+    class Coord:
+        def ask_add(self, *args):
+            asks.append(args)
+            return True, 'filed'
+
+    w = engine.World(coord=Coord(), now=lambda: NOW, cwd=lambda: '/r')
+    doc = store.empty()
+    spent = {e: {'verdict': 'not-now', 'data': {'figure': 'spent'}} for e in cfg.budgets}
+    paused = parse('[plan]\nautolaunch=false\n[items.a]\ntitle="A"\nkind="build"\n'
+                   'repo="/r"\noracle="manual"\nengine=["codex", "claude"]\n',
+                   tmp_path / 'plan.toml')
+    engine._budget_episode(paused, tmp_path, doc, cfg, w, NOW, spent)
+    later = NOW + dt.timedelta(minutes=61)
+    engine._budget_episode(paused, tmp_path, doc, cfg, w, later, spent)
+    assert asks == []
+    held = parse('[plan]\nautolaunch=true\nadmit=["plan-hook"]\n[items.a]\n'
+                 'title="A"\nkind="build"\nrepo="/r"\noracle="manual"\n'
+                 'engine=["codex", "claude"]\n', tmp_path / 'plan.toml')
+    doc['admit'] = {'argv': ['plan-hook'], 'verdict': 'held', 'reason': 'hours'}
+    engine._budget_episode(held, tmp_path, doc, cfg, w, later, spent)
+    assert asks == []
+    doc.pop('admit')
+    engine._budget_episode(plan, tmp_path, doc, cfg, w, later, spent)
+    assert len(asks) == 1
+
+
 def test_full_machine_does_not_start_budget_tradeoff_episode(tmp_path):
     plan = parse('[items.a]\ntitle="A"\nkind="build"\nrepo="/r"\noracle="manual"\n'
                  '[items.b]\ntitle="B"\nkind="build"\nrepo="/r"\noracle="manual"\n'
@@ -226,7 +256,7 @@ def test_busy_box_does_not_start_budget_tradeoff_episode(tmp_path):
 
 @pytest.mark.parametrize('hold', ['busy', 'slots', 'engine_cap'])
 def test_load_only_tick_preserves_budget_wait_age(tmp_path, hold):
-    plan = parse('[items.a]\ntitle="A"\nkind="build"\nrepo="/r"\noracle="manual"\n'
+    plan = parse('[plan]\nautolaunch=true\n[items.a]\ntitle="A"\nkind="build"\nrepo="/r"\noracle="manual"\n'
                  '[items.b]\ntitle="B"\nkind="build"\nrepo="/r"\noracle="manual"\n',
                  tmp_path / 'plan.toml')
     cfg = Config(max_workers=1 if hold == 'slots' else 3,
