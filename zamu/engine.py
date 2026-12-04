@@ -213,7 +213,25 @@ def _pane_tree(world: World, pane: str,
     return out if out and out[0].pid == root else None
 
 
-def park_due(plan: Plan, plan_dir: Path, cfg: Config, world: World) -> list[str]:
+def _only_reporter_in_tree(tree: list[procs_mod.Proc], reporter_pid: int | None) -> bool:
+    """The report command and its shell ancestors may be the only extra processes."""
+    if reporter_pid is None:
+        return False
+    by_pid = {p.pid: p for p in tree}
+    if reporter_pid not in by_pid:
+        return False
+    ancestors = set()
+    pid = reporter_pid
+    while pid in by_pid and pid not in ancestors:
+        ancestors.add(pid)
+        pid = by_pid[pid].ppid
+    return all(p.pid in ancestors for p in tree)
+
+
+def park_due(plan: Plan, plan_dir: Path, cfg: Config, world: World, *,
+             force_review: set[str] | None = None, only: set[str] | None = None,
+             reporter_pid: int | None = None,
+             companions: set[str] | None = None) -> list[str]:
     """Park proved idle windows after a blocked report or sustained quiet pane and CPU."""
     now = world.now()
     changes = []
@@ -222,7 +240,13 @@ def park_due(plan: Plan, plan_dir: Path, cfg: Config, world: World) -> list[str]
         processes: list[procs_mod.Proc] | None = None
         scanned = False
         for iid, it in plan.items.items():
+            if only is not None and iid not in only:
+                continue
             rec = doc.get("items", {}).get(iid, {})
+            if iid in (force_review or set()) and graph.states(plan, doc)[iid] != "review":
+                continue
+            force = (graph.states(plan, doc)[iid] == "review" and
+                     (it.merged_by == "external" or iid in (force_review or set())))
             if graph.states(plan, doc)[iid] in graph.ACTIVE and not rec.get("ours"):
                 last = _parse(rec.get("last_report", ""))
                 if ((rec.get("waiting") or rec.get("stuck")) and last and
@@ -240,6 +264,22 @@ def park_due(plan: Plan, plan_dir: Path, cfg: Config, world: World) -> list[str]
             identity = rec.get("token") or rec.get("session")
             if not identity or world.pane_has_session(pane, identity) is not True:
                 continue
+            siblings = companions or set()
+            if companions is not None:
+                worker = doc.get("workers", {}).get(rec.get("wid"), {})
+                current = {other for other in worker.get("items", [])
+                           if graph.states(plan, doc).get(other) in graph.ACTIVE}
+                if current != {iid, *siblings}:
+                    continue
+            if siblings and any(
+                graph.states(plan, doc).get(other) not in graph.ACTIVE or
+                (graph.states(plan, doc)[other] == "running" and
+                 not (doc["items"][other].get("waiting") or doc["items"][other].get("stuck"))) or
+                any(doc["items"][other].get(key) != rec.get(key)
+                    for key in ("wid", "pane", "worktree", "session", "token", "engine", "ours"))
+                for other in siblings
+            ):
+                continue
             if not scanned:
                 processes = world.scan()
                 scanned = True
@@ -255,10 +295,11 @@ def park_due(plan: Plan, plan_dir: Path, cfg: Config, world: World) -> list[str]
                      previous.get("last_report") == rec.get("last_report") else _iso(now))
             rec["park_sample"] = {"cpu": signature, "since": since,
                                   "last_report": rec.get("last_report")}
-            if len(tree) > 2:
+            if len(tree) > 2 and not (force and _only_reporter_in_tree(tree, reporter_pid)):
                 continue
             stable = _parse(since)
-            if stable is None or (now - stable).total_seconds() < cfg.park_after_minutes * 60:
+            if stable is None or (not force and
+                    (now - stable).total_seconds() < cfg.park_after_minutes * 60):
                 continue
             blocked = rec.get("waiting") or rec.get("stuck")
             last = _parse(rec.get("last_report", ""))
@@ -267,7 +308,7 @@ def park_due(plan: Plan, plan_dir: Path, cfg: Config, world: World) -> list[str]
             quiet_long = (graph.states(plan, doc)[iid] == "running" and last and
                           (now - last).total_seconds() >= cfg.park_after_minutes * 60 and
                           now.timestamp() - activity >= cfg.park_after_minutes * 60)
-            if not (reported_long or quiet_long):
+            if not (force or reported_long or quiet_long):
                 continue
             session = rec.get("session") if rec.get("engine", "claude") == "claude" else rec.get("codex_session")
             if rec.get("engine") == "codex" and not session:
@@ -278,8 +319,8 @@ def park_due(plan: Plan, plan_dir: Path, cfg: Config, world: World) -> list[str]
                 rec["park_refusal"] = "no proven resumable conversation; keep the worker live"
                 continue
             rec.pop("park_refusal", None)
-            locked = (world.merge_locked or world.coord.merge_locked)(it.repo)
-            if locked is not False:
+            locked = (world.merge_locked or world.coord.merge_locked)(it.repo) if not force else False
+            if not force and locked is not False:
                 continue
             try:
                 rc, out, _err = world.run(["git", "-C", rec["worktree"], "status", "--porcelain",
@@ -289,7 +330,9 @@ def park_due(plan: Plan, plan_dir: Path, cfg: Config, world: World) -> list[str]
             if rc != 0:
                 continue
             dirty = [line[3:] for line in out.splitlines() if len(line) >= 4]
-            reason = blocked or f"pane quiet and process tree idle for {cfg.park_after_minutes:g}m"
+            reason = ("external PR review" if force and it.merged_by == "external" else
+                      "PR review" if force else
+                      blocked or f"pane quiet and process tree idle for {cfg.park_after_minutes:g}m")
             # The window is about to close, and with it the only record of what the worker
             # last showed; a wait round on a parked worker reads this instead.
             capture = world.pane_capture(pane)
@@ -325,6 +368,27 @@ def park_due(plan: Plan, plan_dir: Path, cfg: Config, world: World) -> list[str]
             rec["pane"] = ""
             changes.append(f"{iid} parked: {reason}")
             _event(plan_dir, now, iid, "park", reason=reason, asks=asks, dirty=dirty)
+            for other in sorted(siblings):
+                sibling = doc["items"][other]
+                prior = graph.states(plan, doc)[other]
+                sibling_reason = sibling.get("waiting") or sibling.get("stuck") or "PR review"
+                sibling_asks = sorted(set(ASK_IDS.findall(sibling_reason)))
+                sibling_open = world.coord.open_asks(plan.items[other].repo) if sibling_asks else None
+                sibling["parked"] = dict(rec["parked"], reason=sibling_reason,
+                                         asks=sibling_asks,
+                                         asks_seen=sorted(set(sibling_asks) & sibling_open)
+                                         if sibling_open is not None else [],
+                                         prior_state=prior,
+                                         last_report=sibling.get("last_report", ""),
+                                         last_line=sibling.get("last_line", ""),
+                                         quote=sibling.get("pane_quote", ""),
+                                         wait_since=sibling.get("last_report") or wait_since)
+                sibling["state"] = "parked"
+                sibling["worker"] = "parked"
+                sibling["pane"] = ""
+                changes.append(f"{other} parked: {sibling_reason}")
+                _event(plan_dir, now, other, "park", reason=sibling_reason,
+                       asks=sibling_asks, dirty=dirty)
         store.write(plan_dir, doc)
     return changes
 
@@ -383,7 +447,8 @@ def _parse_report_line(raw: str) -> tuple[dt.datetime, str, str] | None:
 
 
 def pulse(plan: Plan, plan_dir: Path, cfg: Config, world: World,
-          oracles_due: bool = True, notify_parks: bool = True) -> dict[str, Any]:
+          oracles_due: bool = True, notify_parks: bool = True,
+          notify_reports: bool = True) -> dict[str, Any]:
     """Check oracles and workers, file escalations, and return what changed.
 
     Oracles and session-coord are consulted outside the lock, because a slow `gh` would
@@ -497,7 +562,8 @@ def pulse(plan: Plan, plan_dir: Path, cfg: Config, world: World,
                 else:
                     when, state, line = parsed
                     outcome = _apply_report(plan, plan_dir, doc, iid, state, line, when, verdict)
-                    changes.append(outcome)
+                    changes.append(f"{outcome}: {line}" if state in ("review", "done") + FLAGS
+                                   else outcome)
                     if state in ("review", "done") + FLAGS:
                         messages.append((outcome, line))
                 rec["report_offset"] = end
@@ -575,8 +641,9 @@ def pulse(plan: Plan, plan_dir: Path, cfg: Config, world: World,
         _record_launch_holds(plan, plan_dir, doc, cfg, budget_readings, now)
         changes += _leftovers(plan, plan_dir, doc, graph.states(plan, doc), cfg, world, now)
         pm = dict(doc.get("pm", {}))
-    for outcome, line in messages:
-        _message_pm(pm, world, plan.name, outcome, line)
+    if notify_reports:
+        for outcome, line in messages:
+            _message_pm(pm, world, plan.name, outcome, line)
     if pr_owed and cfg.pr_tell_workers:
         _tell_pr_news(plan, plan_dir, world, pr_owed)
     parked = park_due(plan, plan_dir, cfg, world)
@@ -615,6 +682,8 @@ def waits(plan: Plan, doc: dict[str, Any], now: dt.datetime) -> list[dict[str, A
         parked = st in graph.PARKED
         if parked:
             info = rec.get("parked", {})
+            if info.get("prior_state") == "review" and not flag:
+                continue  # maintainer review is not a worker waiting for the PM
             kind = flag or "quiet"
             since = (_parse(info.get("wait_since", "")) or _parse(rec.get("last_report", ""))
                      or _parse(info.get("at", "")))
@@ -1764,6 +1833,31 @@ def _regenerable(path: str) -> bool:
     return parts[-1] == ".DS_Store"
 
 
+def worker_park(plan: Plan, plan_dir: Path, world: World, wid: str) -> str:
+    """Park a worker whose items are in review or blocked, keeping its conversation."""
+    doc = store.read(plan_dir)
+    worker = doc.get("workers", {}).get(wid)
+    if worker is None:
+        raise EngineError(f"no worker {wid!r} in plan {plan.name!r}.")
+    sts = graph.states(plan, doc)
+    active = [iid for iid in worker.get("items", []) if sts.get(iid) in graph.ACTIVE]
+    review = [iid for iid in active if sts[iid] == "review"]
+    midwork = [iid for iid in active if sts[iid] == "running" and
+               not (doc["items"][iid].get("waiting") or doc["items"][iid].get("stuck"))]
+    if not review or midwork:
+        raise EngineError(f"worker {wid} needs an item in review and no running mid-work "
+                          "items to park.")
+    iid = review[0]
+    changes = park_due(plan, plan_dir, Config(), world, force_review={iid}, only={iid},
+                       companions=set(active) - {iid})
+    if not changes:
+        reason = store.read(plan_dir)["items"].get(iid, {}).get("park_refusal", "")
+        raise EngineError(f"worker {wid} could not be parked safely"
+                          + (f": {reason}" if reason else "; check pane ownership, process tree, "
+                             "conversation, and merge lock."))
+    return changes[0]
+
+
 def worker_retire(plan: Plan, plan_dir: Path, world: World, wid: str) -> str:
     """Close an idle worker's pane and clean linked worktree, keeping its branch and record."""
     def run(argv: list[str]) -> tuple[int, str, str]:
@@ -2122,6 +2216,8 @@ def report(plan: Plan, plan_dir: Path, world: World, iid: str, state: str, line:
         pm = dict(doc.get("pm", {}))
     if state in ("review", "done") + FLAGS:
         _message_pm(pm, world, plan.name, outcome, line)
+    if state == "review" and it.merged_by == "external":
+        park_due(plan, plan_dir, Config(), world, only={iid}, reporter_pid=os.getpid())
     return outcome
 
 

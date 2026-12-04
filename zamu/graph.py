@@ -152,7 +152,7 @@ def contention(plan: Plan, sts: Mapping[str, str]) -> dict[str, list[str]]:
     """
     by_repo: dict[str, list[str]] = {}
     for iid, it in plan.items.items():
-        if it.kind == "build" and sts[iid] == "review":
+        if it.kind == "build" and it.merged_by == "plan" and sts[iid] == "review":
             for r in it.repos:
                 by_repo.setdefault(r, []).append(iid)
     return {r: ids for r, ids in by_repo.items() if len(ids) > 1}

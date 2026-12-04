@@ -120,7 +120,8 @@ def tick(plan_dir: Path, cfg: config.Config, base_world: Callable[[], engine.Wor
         return t
     t = Tick(plan.name)
     w = world_for(store.read(plan_dir), cfg, base_world)
-    pulsed = engine.pulse(plan, plan_dir, cfg, w, oracles_due=oracles_due, notify_parks=False)
+    pulsed = engine.pulse(plan, plan_dir, cfg, w, oracles_due=oracles_due,
+                          notify_parks=False, notify_reports=False)
     t.changes += pulsed["changes"]
     t.rounds += pulsed.get("rounds", [])
     if oracles_due:
