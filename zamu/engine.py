@@ -269,7 +269,7 @@ def park_due(plan: Plan, plan_dir: Path, cfg: Config, world: World, *,
                     not rec.get("pane") or not rec.get("worktree")):
                 continue
             pane = rec["pane"]
-            bell = doc.get("workers", {}).get(rec.get("wid"), {}).get("doorbell", {})
+            bell = doc.get("workers", {}).get(rec.get("wid") or iid, {}).get("doorbell", {})
             if (bell.get("state") in ("queued", "unconfirmed", "submitted") and
                     bell.get("pane", pane) == pane):
                 continue  # wait for the inbox pass to prove this wake was consumed

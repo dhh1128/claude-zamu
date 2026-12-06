@@ -126,19 +126,24 @@ def test_review_park_ignores_merge_lock(tmp_path):
 
 
 @pytest.mark.parametrize("bell_state", ["queued", "unconfirmed", "submitted"])
-def test_review_worker_with_unread_doorbell_is_not_parked(tmp_path, bell_state):
+@pytest.mark.parametrize("legacy", [False, True])
+def test_review_worker_with_unread_doorbell_is_not_parked(tmp_path, bell_state, legacy):
     plan, _ = setup(tmp_path)
     calls = []
     with store.transaction(tmp_path) as doc:
         doc["items"]["a"]["state"] = "review"
         doc["items"]["a"]["park_refusal"] = "previous refusal"
-        doc["workers"]["worker-a"]["doorbell"] = {"state": bell_state, "pane": "%1"}
+        if legacy:
+            doc["items"]["a"].pop("wid")
+            doc["workers"]["a"] = doc["workers"].pop("worker-a")
+        worker = "a" if legacy else "worker-a"
+        doc["workers"][worker]["doorbell"] = {"state": bell_state, "pane": "%1"}
     assert engine.park_due(plan, tmp_path, Config(), world(calls)) == []
     assert graph.states(plan, store.read(tmp_path))["a"] == "review"
     assert store.read(tmp_path)["items"]["a"]["park_refusal"] == "previous refusal"
     assert not any(call[:2] == ["tmux", "kill-window"] for call in calls)
     with store.transaction(tmp_path) as doc:
-        doc["workers"]["worker-a"]["doorbell"].pop("state")
+        doc["workers"][worker]["doorbell"].pop("state")
     assert engine.park_due(plan, tmp_path, Config(), world(calls)) == [
         "a parked: external PR review"]
 
