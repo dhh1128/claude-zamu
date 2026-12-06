@@ -11,8 +11,13 @@ FIXTURES = Path(__file__).parent / "fixtures"
 def test_claude_trust_dialog_matches_a_live_visible_capture():
     capture = (FIXTURES / "claude_trust_pane.txt").read_text()
     assert pane.trust_dialog(capture)
+    assert pane.trust_dialog("\n".join(capture.splitlines()[-15:]))
+    assert pane.trust_dialog("\n".join(capture.splitlines()[-5:]))
+    assert pane.trust_dialog(" ❯ No, exit\n   Yes, I trust\n   this folder\n"
+                             " Enter to\n confirm · Esc to cancel\n")
     assert not pane.trust_dialog("The worker explained how to trust this folder.\n❯ ")
     assert not pane.trust_dialog("Accessing workspace:\nYes, I trust this folder\n❯ ")
+    assert not pane.trust_dialog("Yes, I trust this folder\n❯ Ready\n")
 
 
 def test_claude_completion_verbs_are_status_not_worker_words():

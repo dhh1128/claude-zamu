@@ -135,7 +135,7 @@ def summary(plan: Plan, doc: dict[str, Any], cfg: Config, now: dt.datetime) -> d
         quiet = r.get("pane_activity")
         if (sts[iid] == "running" and quiet and r.get("worker") != "dead"
                 and not r.get("waiting") and not r.get("stuck")
-                and not r.get("trust_dialog")
+                and not (r.get("trust_dialog") and not r.get("trust_dialog_unreadable"))
                 and not r.get("pane_shells_running")):
             mins = int((now.timestamp() - quiet) // 60)
             if mins >= cfg.pane_quiet_minutes:

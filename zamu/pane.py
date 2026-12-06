@@ -20,10 +20,10 @@ UNSENT_SUFFIX = '")'
 
 def trust_dialog(capture: str) -> bool:
     """Recognize Claude Code's visible workspace trust choice, not prose about trust."""
-    lines = {ANSI.sub("", raw).strip().strip(BOX + " ").removeprefix("❯").strip()
-             for raw in capture.splitlines()}
-    return {"Accessing workspace:", "No, exit", "Yes, I trust this folder",
-            "Enter to confirm · Esc to cancel"} <= lines
+    lines = (ANSI.sub("", raw).strip().strip(BOX + " ").removeprefix("❯").strip()
+             for raw in capture.splitlines())
+    visible = " ".join(" ".join(lines).split())
+    return "Yes, I trust this folder" in visible and "Enter to confirm" in visible
 
 
 def _chrome(line: str) -> bool:

@@ -102,6 +102,12 @@ def test_trust_dialog_is_attention_on_first_pulse_and_clears_when_it_goes(tmp_pa
     assert any("trust dialog in pane %5" in line for line in att)
     assert not any("pane quiet" in line for line in att)
 
+    for _ in range(3):
+        engine.pulse(plan, tmp_path, Config(), _world(T0, [], old_activity, capture=None))
+        att = render.summary(plan, store.read(tmp_path), Config(), T0)["attention"]
+        assert any("trust dialog in pane %5" in line for line in att)
+        assert any("pane quiet 50m" in line for line in att)
+
 
 def test_waiting_and_parked_items_do_not_stall(tmp_path):
     plan = _setup(tmp_path)

@@ -1248,7 +1248,10 @@ def _quiet_panes(plan: Plan, doc: dict[str, Any], sts: dict[str, str], world: Wo
             pane = rec["pane"]
             claude = rec.get("engine", "claude") == "claude"
             capture = world.pane_capture(pane) if claude else None
-            if capture is not None and claude:
+            if claude and capture is None and rec.get("trust_dialog"):
+                rec["trust_dialog_unreadable"] = True
+            elif capture is not None and claude:
+                rec.pop("trust_dialog_unreadable", None)
                 if pane_mod.trust_dialog(capture):
                     rec["trust_dialog"] = True
                 else:
@@ -1977,7 +1980,9 @@ def commit_launch(plan: Plan, plan_dir: Path, cfg: Config, world: World,
                     "worker": "starting"})
         rec.pop("pane_activity", None)
         rec.pop("pane_quote", None)
+        rec.pop("pane_shells_running", None)
         rec.pop("trust_dialog", None)
+        rec.pop("trust_dialog_unreadable", None)
         if engine != "claude":
             rec["session"] = ""
             rec["token"] = ln.token
