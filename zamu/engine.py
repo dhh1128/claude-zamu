@@ -20,7 +20,7 @@ from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any, Callable
 
-from . import budgets, deps as deps_mod, doorbell, graph, launch as launch_mod, oracles, pane as pane_mod, plan_admit as admit_mod, procs as procs_mod, prwatch, store
+from . import budgets, deps as deps_mod, discoveries, doorbell, graph, launch as launch_mod, oracles, pane as pane_mod, plan_admit as admit_mod, procs as procs_mod, prwatch, store
 from .config import Config, ConfigError, ModelSpec
 from .coord import Coord
 from .plan import Item, Plan
@@ -421,6 +421,7 @@ class ReportRead:
     restarted: bool
     lines: tuple[tuple[int, str], ...]
     digest: str
+    data: bytes = b""
 
 
 def _report_lines(path: Path, offset: int, identity: list[int] | None,
@@ -449,7 +450,7 @@ def _report_lines(path: Path, offset: int, identity: list[int] | None,
         except UnicodeDecodeError:
             out.append((pos, ""))
     return ReportRead(file_id, restarted, tuple(out),
-                      hashlib.sha256(data[:pos]).hexdigest())
+                      hashlib.sha256(data[:pos]).hexdigest(), data)
 
 
 def _parse_report_line(raw: str) -> tuple[dt.datetime, str, str] | None:
@@ -600,25 +601,34 @@ def pulse(plan: Plan, plan_dir: Path, cfg: Config, world: World,
             rec.pop("report_read_error", None)
             if read.identity is not None:
                 rec["report_identity"] = list(read.identity)
+            consumed = rec.get("report_offset", 0)
             if read.restarted:
-                rec["report_offset"] = 0
+                consumed = 0
+                rec["report_offset"] = consumed
                 _event(plan_dir, now, iid, "report_file_restart", path=path)
             for end, raw, parsed, verdict in pending:
                 if parsed is None:
-                    reason = f"{path}: malformed report at byte {rec['report_offset']}: {raw[:100]!r}"
+                    reason = f"{path}: malformed report at byte {consumed}: {raw[:100]!r}"
                     rec.setdefault("report_file_errors", []).append(reason)
                     _event(plan_dir, now, iid, "report_file_error", detail=reason)
                 else:
                     when, state, line = parsed
+                    try:
+                        discoveries.copy(plan_dir, iid, worktree, rec)
+                    except discoveries.DiscoveryError as e:
+                        rec["discovery_read_error"] = str(e)
+                        break  # keep this report line for a later pulse
+                    rec.pop("discovery_read_error", None)
                     outcome = _apply_report(plan, plan_dir, doc, iid, state, line, when, verdict,
                                             world=world)
                     changes.append(f"{outcome}: {line}" if state in ("review", "done") + FLAGS
                                    else outcome)
                     if state in ("review", "done") + FLAGS:
                         messages.append((outcome, line))
-                rec["report_offset"] = end
+                consumed = end
+                rec["report_offset"] = consumed
             if read.identity is not None:
-                rec["report_digest"] = read.digest
+                rec["report_digest"] = hashlib.sha256(read.data[:consumed]).hexdigest()
         for iid, (old, reading) in target_probes.items():
             rec = _rec(doc, iid)
             if (graph.states(plan, doc)[iid] not in graph.ACTIVE + graph.PARKED or
@@ -2104,6 +2114,27 @@ def worker_retire(plan: Plan, plan_dir: Path, world: World, wid: str) -> str:
                 raise EngineError(f"cannot inspect worker {wid}'s tree: {err.strip()}")
             if out.strip():
                 raise EngineError(f"worker {wid}'s worktree is dirty; commit or clean it before retiring.")
+            current = next(((iid, doc.get("items", {}).get(iid, {}))
+                            for iid in reversed(w.get("items", []))
+                            if doc.get("items", {}).get(iid, {}).get("worktree") == tree), None)
+            if current:
+                iid, rec = current
+                copied = discoveries.copied(plan_dir, iid, tree, rec)
+                if copied is None:
+                    raise EngineError(f"cannot inspect worker {wid}'s discoveries; "
+                                      "not removing its worktree.")
+                if not copied:
+                    raise EngineError(f"worker {wid}'s worktree has uncopied discoveries; "
+                                      f"reconcile and report {iid} again to copy them to "
+                                      f"{discoveries.path(plan_dir, iid)} before retiring.")
+            else:
+                copied = discoveries.copied(plan_dir, "", tree, {})
+                if copied is None:
+                    raise EngineError(f"cannot inspect worker {wid}'s discoveries; "
+                                      "not removing its worktree.")
+                if not copied:
+                    raise EngineError(f"worker {wid}'s worktree has uncopied discoveries; "
+                                      "move them to the plan directory before retiring.")
             # `git worktree remove` deletes ignored files without asking, and `status` above
             # does not list them. On 2026-11-05 that took a review synthesis and its reports
             # out of a "clean" tree's `.ignored/`. Caches a build regenerates are fine to lose.
@@ -2112,7 +2143,8 @@ def worker_retire(plan: Plan, plan_dir: Path, world: World, wid: str) -> str:
             if rc != 0:
                 raise EngineError(f"cannot inspect worker {wid}'s tree: {err.strip()}")
             kept = [line[3:] for line in out.splitlines()
-                    if line.startswith("!! ") and not _regenerable(line[3:])]
+                    if line.startswith("!! ") and not _regenerable(line[3:])
+                    and not line[3:].startswith(".zamu/discoveries")]
             if kept:
                 shown = ", ".join(kept[:5]) + (f" and {len(kept) - 5} more" if len(kept) > 5 else "")
                 raise EngineError(f"worker {wid}'s worktree holds ignored files that removing it "
@@ -2772,6 +2804,12 @@ def report(plan: Plan, plan_dir: Path, world: World, iid: str, state: str, line:
                     owned.append(key)
             _sync_claimed_pids(doc, ps)
         _promote_pending_worktrees(doc, worktree_proofs)
+        rec = _rec(doc, iid)
+        try:
+            discoveries.copy(plan_dir, iid, rec.get("worktree", ""), rec)
+        except discoveries.DiscoveryError as e:
+            raise EngineError(str(e)) from None
+        rec.pop("discovery_read_error", None)
         outcome = _apply_report(plan, plan_dir, doc, iid, state, line, now, verdict, evidence,
                                 world.pane(), target, world)
         pm = dict(doc.get("pm", {}))

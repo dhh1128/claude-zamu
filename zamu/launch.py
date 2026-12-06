@@ -75,6 +75,10 @@ def worker_prompt(plan: Plan, it: Item, worktree: str, resume: bool, changed: st
                 if assignment_setup else f"You are in the worktree {worktree} on branch {it.topic}.")
     return (
         f"{head} Read {briefs} before doing anything else. {location} "
+        f"Write discoveries to {plan.path.parent.resolve() / 'discoveries' / (it.id + '.md')}; "
+        f"that plan directory survives worktree removal. If your engine cannot write there, "
+        f"write to {worktree}/.zamu/discoveries.md and zamu will copy it when you report; "
+        f"report after each edit before merge-pr or any worktree removal. "
         f"Report to the project manager with `{rep} running \"<one "
         f"line>\"` at each milestone, `{rep} review \"<PR url>\"` once your PR is open, `{rep} "
         f"done \"<one line>\"` when you believe the work is finished, `{rep} waiting \"<what the "

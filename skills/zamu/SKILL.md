@@ -197,6 +197,8 @@ Weekly, or when Daniel asks:
 
 You were started with a prompt naming your plan and item. Read the briefs it names before anything else. Report with `zamu report --plan <plan> <item> <state> "<one line>"`:
 
+Write findings that should outlive your worktree to the absolute path `<plan dir>/discoveries/<item>.md` named in your worker prompt. If your engine cannot write outside the worktree, write to `<worktree>/.zamu/discoveries.md`; zamu copies it to the plan directory when it accepts your next report. Report after changing that fallback file, and check that the copy succeeded before `merge-pr` or any other worktree removal.
+
 - `running` at each real milestone, not every step;
 - `review` with the PR URL once it is open;
 - `done` when you believe the work is finished — zamu checks the exit condition itself, so a `done` before the merge leaves the item in review, which is correct. Add `--evidence <path or URL>` naming where the proof lives (a run log, an evidence file, the PR);

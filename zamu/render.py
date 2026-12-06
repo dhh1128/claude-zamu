@@ -122,6 +122,8 @@ def summary(plan: Plan, doc: dict[str, Any], cfg: Config, now: dt.datetime) -> d
             attention.append(f"{iid}: {error}")
         if r.get("report_read_error") and sts[iid] in graph.ACTIVE:
             attention.append(f"{iid}: {r['report_read_error']}")
+        if r.get("discovery_read_error") and sts[iid] in graph.ACTIVE:
+            attention.append(f"{iid}: {r['discovery_read_error']}")
         if r.get("park_refusal") and sts[iid] in graph.ACTIVE:
             attention.append(f"{iid}: idle but cannot park: {_short(r['park_refusal'])}")
     for iid in plan.items:
@@ -360,6 +362,9 @@ def show(plan: Plan, doc: dict[str, Any], iid: str, events: list[dict[str, Any]]
         lines.append(f"  oracle {' AND '.join(it.oracle)}")
     if it.brief:
         lines.append(f"  brief {it.brief}")
+    discoveries = plan.path.parent.resolve() / "discoveries" / f"{iid}.md"
+    if discoveries.is_file():
+        lines.append(f"  discoveries {discoveries}")
     if it.question:
         lines.append(f"  question {it.question}")
     if it.due:
@@ -368,6 +373,8 @@ def show(plan: Plan, doc: dict[str, Any], iid: str, events: list[dict[str, Any]]
               "last_line", "stuck", "waiting", "wait_target", "parked", "park_refusal", "stale", "reopened", "ask", "note"):
         if r.get(k):
             lines.append(f"  {k} {r[k]}")
+    if r.get("discovery_read_error"):
+        lines.append(f"  discoveries error {r['discovery_read_error']}")
     for e in r.get("evidence", [])[-3:]:
         pins = ", ".join(f"{k}={v}" for k, v in e.get("pins", {}).items())
         lines.append(f"  evidence {e['at']} ({e['by']}): {e['ref']}" + (f" at {pins}" if pins else ""))
