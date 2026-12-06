@@ -11,24 +11,36 @@ CODEX_OUTPUT = re.compile(r"^•\s+(?:Ran|Exited|Worked for)\b")
 SPINNER = re.compile(r"[\u2800-\u28ff◐◑◒◓⟳]")
 
 
-def _working_before(lines: list[str], prompt: int) -> bool:
-    """Accept only a known idle tail; unknown status details defer the ring."""
+def _status_before(lines: list[str], prompt: int) -> tuple[bool, str]:
+    """Return whether the visible tail may still be working and its decisive line."""
     for raw in reversed(lines[:prompt]):
         line = raw.strip()
         if not line:
             continue
         if CODEX_BUSY.match(line) or SPINNER.search(line) or "esc to interrupt" in line:
-            return True
+            return True, line
         if line.startswith(("└", "↳", "Tip:")):
             continue
         if CODEX_OUTPUT.match(line) or line.startswith("Worked for "):
-            return False
+            return False, line
         if line.startswith((">_ OpenAI Codex", "~/")):
-            return False  # startup chrome, before any work has appeared
+            return False, line  # startup chrome, before any work has appeared
         if raw.startswith(("  ", "\t")):
             continue  # wrapped output or status detail; find its bullet above
-        return True
-    return False
+        return True, line
+    return False, ""
+
+
+def working_line(capture: str | None) -> str:
+    """The last visible line that kept a Codex composer from being called idle."""
+    if capture is None:
+        return ""
+    lines = [ANSI.sub("", line).rstrip() for line in capture.splitlines()]
+    for i in range(len(lines) - 1, -1, -1):
+        if lines[i].strip().startswith("›"):
+            busy, line = _status_before(lines, i)
+            return line[:120] if busy else ""
+    return ""
 
 
 def composer(capture: str | None) -> str | None:
@@ -40,7 +52,7 @@ def composer(capture: str | None) -> str | None:
         line = lines[i].strip()
         if not line.startswith("›"):
             continue
-        if _working_before(lines, i):
+        if _status_before(lines, i)[0]:
             return "working"
         value = line[1:].strip()
         if value == DOORBELL.strip():

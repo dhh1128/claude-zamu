@@ -2627,7 +2627,7 @@ def doorbell_pass(plan: Plan, plan_dir: Path, world: World) -> None:
 
     A reservation is durable before any keystroke. An uncertain send is never typed again;
     only the exact constant already in Codex's composer can receive one more Enter.
-    A ten-per-hour safety ceiling on new rings raises attention rather than silently queueing.
+    A ten-per-hour safety ceiling in this plan's worker ledger raises attention.
     """
     unread = getattr(world.coord, "unread_ids", None)
     if unread is None:
@@ -2693,6 +2693,7 @@ def doorbell_pass(plan: Plan, plan_dir: Path, world: World) -> None:
             if not ids:
                 live.pop("state", None)
                 live.pop("attention", None)
+                live.pop("working_since", None)
                 live.pop("rung_ids", None)
                 live.pop("batch_ids", None)
                 live.pop("submit_retried", None)
@@ -2759,10 +2760,26 @@ def doorbell_pass(plan: Plan, plan_dir: Path, world: World) -> None:
                 doc["workers"][wid]["doorbell"]["state"] = "submitted"
             continue
         if state not in ("empty", "exact"):
-            if state is None:
-                with store.transaction(plan_dir) as doc:
-                    doc["workers"][wid]["doorbell"]["attention"] = (
-                        f"doorbell for {wid}: pane {pane} composer is unreadable")
+            with store.transaction(plan_dir) as doc:
+                live = doc["workers"][wid]["doorbell"]
+                if state == "working":
+                    since = _parse(live.get("working_since", ""))
+                    if since is None:
+                        since = now
+                        live["working_since"] = _iso(now)
+                    live.setdefault("batch_ids", sorted(ids))
+                    if now - since >= dt.timedelta(minutes=10):
+                        line = doorbell.working_line(capture) or "unknown status"
+                        live["attention"] = (f"doorbell for {wid}: pane {pane} deferred as working "
+                                             f"for 10m; last pane line {line!r}")
+                    else:
+                        live.pop("attention", None)
+                else:
+                    live.pop("working_since", None)
+                    if state is None:
+                        live["attention"] = f"doorbell for {wid}: pane {pane} composer is unreadable"
+                    else:
+                        live.pop("attention", None)
             continue
         with store.transaction(plan_dir) as doc:
             live = doc["workers"][wid]["doorbell"]
@@ -2784,6 +2801,7 @@ def doorbell_pass(plan: Plan, plan_dir: Path, world: World) -> None:
                 live["state"] = "unconfirmed"
                 live["batch_ids"] = sorted(ids)
             live["enter_sent"] = False
+            live.pop("working_since", None)
             live.pop("attention", None)
         ok = True
         if state == "empty":
@@ -2890,10 +2908,11 @@ def tell(plan: Plan, plan_dir: Path, world: World, item_or_wid: str, text: str) 
         # can strand a wholly new unread batch without any attention.
         if ((current_ids is None and not (external_rung or external_unknown)) or
                 (old_batch and current_ids is not None and old_batch.isdisjoint(current_ids))):
-            for key in ("state", "submit_retried", "rung_ids", "batch_ids", "external_rung", "send_failed", "enter_sent"):
+            for key in ("state", "submit_retried", "rung_ids", "batch_ids", "external_rung", "send_failed", "enter_sent", "working_since"):
                 live.pop(key, None)
         if external_rung:
             live["state"] = "submitted"
+            live.pop("working_since", None)
             live["external_rung"] = True
             live["enter_sent"] = True
             live.pop("submit_retried", None)
@@ -2902,11 +2921,14 @@ def tell(plan: Plan, plan_dir: Path, world: World, item_or_wid: str, text: str) 
                 live["rung_ids"] = sorted(current_ids)
         elif external_unknown:
             live["state"] = "unconfirmed"
+            live.pop("working_since", None)
             live["enter_sent"] = True
             if current_ids is not None:
                 live["batch_ids"] = sorted(current_ids)
         elif live.get("state") not in ("unconfirmed",) and not (
                 live.get("state") == "submitted" and live.get("submit_retried")):
+            if live.get("state") != "queued":
+                live.pop("working_since", None)
             live["state"] = "queued"
             live.pop("submit_retried", None)
             live.pop("external_rung", None)

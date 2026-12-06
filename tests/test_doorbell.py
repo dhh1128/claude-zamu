@@ -14,6 +14,7 @@ FIXTURE = Path(__file__).parent / "fixtures" / "codex_doorbell_pending.txt"
 IDLE_FIXTURE = Path(__file__).parent / "fixtures" / "codex_idle_pane.txt"
 WORKING_FIXTURE = Path(__file__).parent / "fixtures" / "codex_working_pane.txt"
 WAITING_FIXTURE = Path(__file__).parent / "fixtures" / "codex_waiting_terminal_pane.txt"
+DONE_FIXTURE = Path(__file__).parent / "fixtures" / "codex_completed_turn_pane.txt"
 
 
 class Coord:
@@ -63,6 +64,7 @@ def test_real_codex_composer_fixture_is_exact_pending_input():
 
 def test_real_idle_codex_pane_has_an_empty_composer():
     assert doorbell.composer(IDLE_FIXTURE.read_text()) == "empty"
+    assert doorbell.composer(DONE_FIXTURE.read_text()) == "empty"
 
 
 def test_codex_working_indicator_makes_empty_composer_busy():
@@ -257,6 +259,28 @@ def test_draft_tell_rings_on_first_empty_watch_pass(tmp_path):
     assert sent == []
     w.pane_capture = lambda p: "› Ask Codex to do anything"
     engine.doorbell_pass(plan, d, w)
+    assert sent == [("%9", " >>> session-coord inbox"), ("%9", None)]
+
+
+def test_working_deferral_raises_pane_attention_after_ten_minutes(tmp_path):
+    plan, d = setup(tmp_path)
+    coord = Coord()
+    w, sent = world(coord, capture="• Unrecognised status\n› Ask Codex to do anything")
+    assert engine.tell(plan, d, w, "a", "need review").endswith("doorbell pending")
+    assert store.read(d)["workers"]["w"]["doorbell"]["working_since"] == NOW.isoformat()
+    w.now = lambda: NOW + dt.timedelta(minutes=9)
+    assert engine.tell(plan, d, w, "a", "another detail").endswith("doorbell pending")
+    assert store.read(d)["workers"]["w"]["doorbell"]["working_since"] == NOW.isoformat()
+    w.now = lambda: NOW + dt.timedelta(minutes=11)
+    engine.doorbell_pass(plan, d, w)
+    bell = store.read(d)["workers"]["w"]["doorbell"]
+    assert bell["state"] == "queued"
+    assert "%9" in bell["attention"] and "Unrecognised status" in bell["attention"]
+    assert sent == []
+    w.pane_capture = lambda p: IDLE_FIXTURE.read_text()
+    engine.doorbell_pass(plan, d, w)
+    bell = store.read(d)["workers"]["w"]["doorbell"]
+    assert "working_since" not in bell and "attention" not in bell
     assert sent == [("%9", " >>> session-coord inbox"), ("%9", None)]
 
 
