@@ -122,6 +122,15 @@ class Coord:
         # from being recorded as an escalation that happened.
         return False, (err or out).strip() or f"session-coord exited {rc}"
 
+    def ask_dissolve(self, repo: str, tag: str) -> tuple[bool, str]:
+        """Close a recovery ask that was made obsolete by a live PM proof."""
+        r = self._call(["ask", "dissolve", "--repo", repo, "--tag", tag])
+        if r is None:
+            return False, "session-coord could not be run"
+        rc, out, err = r
+        return (rc == 0 and f"dissolved {tag}" in out,
+                (out or err).strip() or f"session-coord exited {rc}")
+
     def msg(self, repo: str, target: str, text: str, worker: bool = False,
             no_ring: bool = False) -> tuple[bool, str]:
         """File mail, optionally asking session-coord to leave ringing to zamu.

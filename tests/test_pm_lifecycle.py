@@ -106,9 +106,11 @@ def test_pm_target_liveness_distinguishes_unreadable_from_absent():
 
 class PMCoord(Coord):
     def __init__(self):
+        super().__init__()
         self.rows = []
         self.asks = []
         self.msgs = []
+        self.dissolved = []
 
     def live_target(self, repo, target):
         return None if self.rows is None else any(
@@ -120,6 +122,10 @@ class PMCoord(Coord):
     def ask_add(self, repo, tag, kind, text, depends_on=()):
         self.asks.append((repo, tag, kind, text))
         return True, f"filed {tag}"
+
+    def ask_dissolve(self, repo, tag):
+        self.dissolved.append((repo, tag))
+        return True, f"dissolved {tag}"
 
     def msg(self, repo, target, text):
         self.msgs.append((repo, target, text))
