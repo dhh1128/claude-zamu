@@ -25,7 +25,7 @@ class FakeCoord:
     def board(self, repo):
         return self.rows
 
-    def msg(self, repo, target, message, worker=False):
+    def msg(self, repo, target, message, worker=False, no_ring=False):
         self.sent.append((repo, target, message))
         self.worker_flags.append(worker)
         return self.result
@@ -234,6 +234,23 @@ def test_coord_omits_worker_by_default():
                   binary="session-coord")
     coord.msg("/r", "pm", "digest")
     assert "--worker" not in seen[0]
+
+
+def test_coord_files_without_session_coord_ringing_for_zamu_path():
+    seen = []
+    coord = Coord(run=lambda argv: seen.append(argv) or (0, "filed for worker, and not rung", ""),
+                  binary="session-coord")
+    assert coord.msg("/r", "sid-1", "Hello", worker=True, no_ring=True)[0]
+    assert "--no-ring" in seen[0]
+
+
+def test_coord_unread_ids_distinguishes_empty_from_unreadable():
+    coord = Coord(run=lambda argv: (0, "#ids a b\nmail body\n", ""), binary="session-coord")
+    assert coord.unread_ids("/r", "sid-1") == {"a", "b"}
+    coord.run = lambda argv: (0, "#ids \nInbox empty\n", "")
+    assert coord.unread_ids("/r", "sid-1") == set()
+    coord.run = lambda argv: (2, "", "cannot read inbox")
+    assert coord.unread_ids("/r", "sid-1") is None
 
 
 def test_an_older_session_coord_without_worker_still_delivers():

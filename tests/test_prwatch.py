@@ -147,9 +147,12 @@ class FakeCoord(Coord):
     def open_asks(self, repo):
         return set()
 
-    def msg(self, repo, target, text, worker=False):
+    def msg(self, repo, target, text, worker=False, no_ring=False):
         self.msgs.append((target, text, worker))
         return True, "filed for worker" if worker else ""
+
+    def unread_ids(self, repo, session):
+        return None
 
 
 class GH:
@@ -323,12 +326,12 @@ class FlakyCoord(FakeCoord):
         super().__init__(live=True)
         self.fail = fail
 
-    def msg(self, repo, target, text, worker=False):
+    def msg(self, repo, target, text, worker=False, no_ring=False):
         if worker and self.fail:
             self.fail -= 1
             self.msgs.append((target, text, "refused"))
             return False, "inbox unavailable"
-        return super().msg(repo, target, text, worker)
+        return super().msg(repo, target, text, worker, no_ring)
 
 
 def test_a_failed_tell_is_retried_and_only_what_was_sent_counts_as_told(plan_dir):

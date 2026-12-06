@@ -20,7 +20,7 @@ from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any, Callable
 
-from . import budgets, deps as deps_mod, graph, launch as launch_mod, oracles, pane as pane_mod, plan_admit as admit_mod, procs as procs_mod, prwatch, store
+from . import budgets, deps as deps_mod, doorbell, graph, launch as launch_mod, oracles, pane as pane_mod, plan_admit as admit_mod, procs as procs_mod, prwatch, store
 from .config import Config, ConfigError, ModelSpec
 from .coord import Coord
 from .plan import Item, Plan
@@ -57,6 +57,8 @@ class World:
     pane_activity: Callable[[str], "float | None"] = lambda pane: None
     #: The visible screen only, or None when tmux could not capture it.
     pane_capture: Callable[[str], "str | None"] = lambda pane: None
+    #: Send literal text or one Enter to a pane; False means tmux refused.
+    pane_send: Callable[[str, "str | None"], bool] = lambda pane, text: False
     #: The pid of every tmux pane's process, or None when tmux cannot be asked. Anything under
     #: a pane is somebody's live session and is never reaped.
     pane_pids: Callable[[], "list[int] | None"] = lambda: None
@@ -683,6 +685,7 @@ def pulse(plan: Plan, plan_dir: Path, cfg: Config, world: World,
         for change in parked:
             _message_pm(pm, world, plan.name, change, change.partition(": ")[2])
     changes += parked
+    doorbell_pass(plan, plan_dir, world)
     return {"changes": changes, "rounds": wait_rounds(plan, plan_dir, world),
             "budget_readings": budget_readings, "admit_reading": admit_reading}
 
@@ -724,6 +727,9 @@ def waits(plan: Plan, doc: dict[str, Any], now: dt.datetime) -> list[dict[str, A
                     info.get("quote") or rec.get("pane_quote") or info.get("reason", ""))
         elif st in graph.ACTIVE and flag:
             kind, since, line = flag, _parse(rec.get("last_report", "")), rec[flag]
+        elif st == "review" and rec.get("review_unread_since") and rec.get("pane"):
+            kind, since = "quiet", _parse(rec["review_unread_since"])
+            line = "unread mail at idle review prompt"
         elif st == "running" and rec.get("pane") and rec.get("worker") != "dead":
             sample = rec.get("park_sample", {})
             activity = rec.get("pane_activity")
@@ -2326,8 +2332,147 @@ def adopt(plan: Plan, plan_dir: Path, world: World, iid: str, session: str, pane
 
 # --- report, mark, attach -----------------------------------------------------------------
 
+def doorbell_pass(plan: Plan, plan_dir: Path, world: World) -> None:
+    """Ring filed worker mail within zamu's own per-worker budget, then verify Codex sends.
+
+    A reservation is durable before any keystroke. An uncertain send is never typed again;
+    only the exact constant already in Codex's composer can receive one more Enter.
+    """
+    unread = getattr(world.coord, "unread_ids", None)
+    if unread is None:
+        return
+    now = world.now()
+    snap = store.read(plan_dir)
+    for wid, worker in snap.get("workers", {}).items():
+        items = [i for i in worker.get("items", []) if i in plan.items]
+        active = [i for i in items if snap["items"].get(i, {}).get("state") in ("running", "review")]
+        bell = worker.get("doorbell", {})
+        if not active or (not bell.get("state") and not any(
+                snap["items"].get(i, {}).get("state") == "review" for i in active)):
+            continue
+        iid = active[-1]
+        rec = snap["items"].get(iid, {})
+        repo = plan.items[iid].repo
+        engine_name = rec.get("engine") or worker.get("engine")
+        session = bell.get("session") or rec.get("codex_session") or rec.get("session") or worker.get("session")
+        pane = bell.get("pane") or rec.get("pane") or worker.get("pane")
+        if repo and pane and not session:
+            board = world.coord.board(repo)
+            matches = ([row for row in board if row.get("pane") == pane and
+                        (not row.get("engine") or row["engine"] == engine_name)]
+                       if board is not None else [])
+            if len(matches) == 1:
+                session = matches[0]["session_id"]
+        if not repo or not session or not pane:
+            continue
+        ids = unread(repo, session)
+        if ids is None:
+            with store.transaction(plan_dir) as doc:
+                for item in active:
+                    doc["items"].get(item, {}).pop("review_unread_since", None)
+                live = doc["workers"][wid].get("doorbell", {})
+                if live.get("state"):
+                    live["attention"] = f"doorbell for {wid}: could not check unread mail for pane {pane}"
+            continue
+        capture = world.pane_capture(pane)
+        state = (doorbell.composer(capture) if engine_name == "codex" else
+                 doorbell.claude_composer(capture))
+        with store.transaction(plan_dir) as doc:
+            for item in active:
+                r = doc["items"].get(item, {})
+                if r.get("state") != "review":
+                    continue
+                if ids and state in ("empty", "exact"):
+                    r.setdefault("review_unread_since", _iso(now))
+                else:
+                    r.pop("review_unread_since", None)
+            live = doc["workers"].get(wid, {}).setdefault("doorbell", {})
+            if not ids:
+                live.pop("state", None)
+                live.pop("attention", None)
+                live.pop("rung_ids", None)
+                continue
+            if not live.get("state"):
+                continue
+        rows = world.coord.board(repo)
+        matches = ([r for r in rows if r.get("session_id") == session and r.get("pane") == pane]
+                   if rows is not None else [])
+        worktree = rec.get("worktree") or worker.get("worktree")
+        identity_ok = (len(matches) == 1 and
+                       (not matches[0].get("engine") or matches[0]["engine"] == engine_name) and
+                       (not worktree or not matches[0].get("workdir") or
+                        Path(matches[0]["workdir"]).resolve() == Path(worktree).resolve()))
+        if not identity_ok or world.pane_exists(pane) is not True:
+            with store.transaction(plan_dir) as doc:
+                doc["workers"][wid]["doorbell"]["attention"] = f"doorbell for {wid}: pane {pane} ownership could not be confirmed"
+            continue
+        if bell.get("state") == "unconfirmed":
+            if state == "exact" and not bell.get("submit_retried"):
+                with store.transaction(plan_dir) as doc:
+                    live = doc["workers"][wid]["doorbell"]
+                    live["submit_retried"] = _iso(now)
+                    live["state"] = "submitted"
+                ok = world.pane_send(pane, None)
+                with store.transaction(plan_dir) as doc:
+                    live = doc["workers"][wid]["doorbell"]
+                    if ok:
+                        live["rung_ids"] = sorted(ids)
+                        _event(plan_dir, now, iid, "doorbell_submit", pane=pane, wid=wid)
+                    else:
+                        live["attention"] = f"doorbell for {wid}: Enter failed in pane {pane}"
+            elif state != "exact":
+                with store.transaction(plan_dir) as doc:
+                    doc["workers"][wid]["doorbell"]["attention"] = (
+                        f"doorbell for {wid}: pane {pane} composer changed or could not be read")
+            continue
+        if bell.get("state") != "queued":
+            if bell.get("state") == "submitted" and bell.get("submit_retried") and state == "exact":
+                with store.transaction(plan_dir) as doc:
+                    doc["workers"][wid]["doorbell"]["attention"] = (
+                        f"doorbell for {wid}: exact text still unsubmitted in pane {pane} after one retry")
+            continue
+        if ids.intersection(bell.get("rung_ids", [])):
+            with store.transaction(plan_dir) as doc:
+                doc["workers"][wid]["doorbell"]["state"] = "submitted"
+            continue
+        if state not in ("empty", "exact"):
+            with store.transaction(plan_dir) as doc:
+                doc["workers"][wid]["doorbell"]["attention"] = (
+                    f"doorbell for {wid}: pane {pane} composer is busy or unreadable")
+            continue
+        attempts = [_parse(t) for t in bell.get("attempts", [])]
+        attempts = [t for t in attempts if t and now - t < dt.timedelta(hours=1)]
+        if state == "empty" and len(attempts) >= 3:
+            continue
+        with store.transaction(plan_dir) as doc:
+            live = doc["workers"][wid]["doorbell"]
+            if live.get("state") != "queued":
+                continue
+            if state == "exact":
+                live["state"] = "submitted"
+                live["submit_retried"] = _iso(now)
+            else:
+                live["attempts"] = [_iso(t) for t in attempts] + [_iso(now)]
+                live["state"] = "unconfirmed" if engine_name == "codex" else "submitted"
+            live.pop("attention", None)
+        ok = True
+        if state == "empty":
+            ok = world.pane_send(pane, doorbell.DOORBELL)
+        if ok:
+            ok = world.pane_send(pane, None)
+        with store.transaction(plan_dir) as doc:
+            live = doc["workers"][wid]["doorbell"]
+            if ok:
+                if engine_name != "codex" or state == "exact":
+                    live["rung_ids"] = sorted(ids)
+                _event(plan_dir, now, iid, "doorbell_ring", pane=pane, wid=wid,
+                       reused=(state == "exact"))
+            else:
+                live["attention"] = f"doorbell for {wid}: send failed in pane {pane}"
+
+
 def tell(plan: Plan, plan_dir: Path, world: World, item_or_wid: str, text: str) -> str:
-    """Deliver to a recorded worker through session-coord, with no direct-send fallback."""
+    """File to a recorded worker, then ring through zamu's durable doorbell path."""
     if not text.strip():
         raise EngineError("tell needs message text.")
     doc = store.read(plan_dir)
@@ -2386,7 +2531,7 @@ def tell(plan: Plan, plan_dir: Path, world: World, item_or_wid: str, text: str) 
         if exists is None:
             raise EngineError(f"could not check pane {pane} for worker {wid}; nothing sent.")
 
-    ok, note = world.coord.msg(repo, address, text, worker=True)
+    ok, note = world.coord.msg(repo, address, text, worker=True, no_ring=True)
     # A race after the board read can make session-coord's unregistered path return success
     # for a direct send or held mail. Only its registered-inbox confirmation counts here.
     if not ok or not note.startswith("filed for "):
@@ -2394,7 +2539,23 @@ def tell(plan: Plan, plan_dir: Path, world: World, item_or_wid: str, text: str) 
     with store.locked(plan_dir):
         for iid in items:
             _event(plan_dir, world.now(), iid, "tell", wid=wid, text=text[:80])
-    return f"told {wid}: {note}"
+    with store.transaction(plan_dir) as doc:
+        owner = doc.setdefault("workers", {}).setdefault(wid, {
+            "items": items, "engine": engine_name, "session": session, "pane": pane})
+        live = owner.setdefault("doorbell", {})
+        live.update({"repo": repo, "session": matches[0]["session_id"],
+                     "pane": registered_pane or pane})
+        if live.get("state") not in ("unconfirmed",) and not (
+                live.get("state") == "submitted" and live.get("submit_retried")):
+            live["state"] = "queued"
+            live.pop("submit_retried", None)
+        live.pop("attention", None)
+    doorbell_pass(plan, plan_dir, world)
+    bell = store.read(plan_dir).get("workers", {}).get(wid, {}).get("doorbell", {})
+    status = ("needs attention" if bell.get("attention") else
+              "pending" if bell.get("state") == "queued" else
+              "sent, verifying" if bell.get("state") == "unconfirmed" else "sent")
+    return f"told {wid}: mail filed; doorbell {status}"
 
 
 def _apply_report(plan: Plan, plan_dir: Path, doc: dict[str, Any], iid: str, state: str,

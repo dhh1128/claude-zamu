@@ -1,6 +1,6 @@
 """The session-coord adapter: liveness, the ask queue, and waking the PM.
 
-zamu reuses session-coord rather than reimplementing any of it. Liveness in particular took
+zamu reuses session-coord for liveness and mail. Liveness in particular took
 session-coord eleven review rounds to get right -- pid recycling, tmux server restarts, panes
 that hold a different claude than the one recorded -- and a second copy would drift from the
 first the day either changed. So a worker is live iff session-coord's own board, which sweeps
@@ -9,6 +9,10 @@ stale records by that logic, still lists its session id.
 Everything here goes through the `session-coord` command, never its Python, because the two
 plugins are installed and upgraded separately. Each call can fail, and every failure is
 reported as *could not look* (None), never as an empty answer.
+
+Worker mail is filed without a ring. zamu owns its worker doorbell budget and retries in
+`engine.doorbell_pass`, because session-coord's unread-count suppression can hide an unrung
+message. Ordinary peer and PM messages continue to use session-coord's own ringing path.
 """
 
 from __future__ import annotations
@@ -109,19 +113,35 @@ class Coord:
         # from being recorded as an escalation that happened.
         return False, (err or out).strip() or f"session-coord exited {rc}"
 
-    def msg(self, repo: str, target: str, text: str, worker: bool = False) -> tuple[bool, str]:
+    def msg(self, repo: str, target: str, text: str, worker: bool = False,
+            no_ring: bool = False) -> tuple[bool, str]:
         """`worker` charges the doorbell to session-coord's per-worker budget, three an hour for
         each worker, so a PM's rings to its workers leave its own budget for peers (2026-11-12).
         An older session-coord refuses the flag at argument parsing, before anything is filed,
         so retrying without it cannot deliver twice."""
-        argv = ["msg", "--repo", repo] + (["--worker"] if worker else []) + [target, text]
+        argv = ["msg", "--repo", repo] + (["--worker"] if worker else [])
+        if no_ring:
+            argv.append("--no-ring")
+        argv += [target, text]
         r = self._call(argv)
         if worker and r is not None and r[0] == 2 and _rejects_worker_flag(r[2] or ""):
-            r = self._call(["msg", "--repo", repo, target, text])
+            r = self._call(["msg", "--repo", repo] + (["--no-ring"] if no_ring else [])
+                           + [target, text])
         if r is None:
             return False, "session-coord could not be run"
         rc, out, err = r
         return rc == 0, ((out or err) if rc == 0 else (err or out)).strip()
+
+    def unread_ids(self, repo: str, session: str) -> set[str] | None:
+        """Read a recipient's unread id snapshot without acknowledging it."""
+        r = self._call(["inbox", "--repo", repo, "--session", session,
+                        "--peek", "--ids", "--quiet"])
+        if r is None or r[0] != 0:
+            return None
+        first = r[1].splitlines()[0] if r[1] else ""
+        if not first.startswith("#ids "):
+            return None
+        return set(first[5:].split())
 
     def open_asks(self, repo: str) -> set[str] | None:
         """Tags in the printed queue; None if the queue could not be read."""

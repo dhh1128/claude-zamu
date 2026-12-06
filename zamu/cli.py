@@ -139,6 +139,16 @@ def _pane_capture(pane: str) -> str | None:
         return None
 
 
+def _pane_send(pane: str, text: str | None) -> bool:
+    """Type literal doorbell text, or press one Enter after ownership was checked."""
+    argv = (["tmux", "send-keys", "-t", pane, "-l", "--", text] if text is not None else
+            ["tmux", "send-keys", "-t", pane, "Enter"])
+    try:
+        return subprocess.run(argv, capture_output=True, text=True, timeout=5).returncode == 0
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+
+
 def _pane_pids() -> list[int] | None:
     try:
         r = subprocess.run(["tmux", "list-panes", "-a", "-F", "#{pane_pid}"], capture_output=True,
@@ -204,6 +214,7 @@ def world() -> engine.World:
     return engine.World(tmux_session=_tmux_session, pane_exists=_pane_exists,
                         pane_has_session=_pane_has_session,
                         scan=procs.scan, pane_activity=_pane_activity, pane_capture=_pane_capture,
+                        pane_send=_pane_send,
                         pane_pids=_pane_pids,
                         pane_pid=_pane_pid,
                         pane_cwd=_pane_cwd,

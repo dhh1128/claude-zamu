@@ -95,6 +95,13 @@ def test_stuck_fires_like_waiting(tmp_path):
     assert block.startswith("a: stuck 45m")
 
 
+def test_review_with_unread_mail_at_idle_prompt_gets_wait_round(tmp_path):
+    plan, _ = setup(tmp_path, rec={"state": "review", "review_unread_since": engine._iso(T0)})
+    assert engine.wait_rounds(plan, tmp_path, world(at(29))) == []
+    (block,) = engine.wait_rounds(plan, tmp_path, world(at(31)))
+    assert block.startswith('a: quiet 31m, "unread mail at idle review prompt"')
+
+
 def test_one_round_per_worker_then_doubling_backoff(tmp_path):
     plan, _ = setup(tmp_path, rec={"waiting": "which cap?"})
     fired = [m for m in range(0, 400, 1) if engine.wait_rounds(plan, tmp_path, world(at(m)))]

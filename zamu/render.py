@@ -62,6 +62,10 @@ def summary(plan: Plan, doc: dict[str, Any], cfg: Config, now: dt.datetime) -> d
     if pm.get("ask_error"):
         attention.append(f"PM recovery escalation failed: {_short(pm['ask_error'], 70)}")
     attention += [_short(a, 220) for a in prwatch.attention(plan, doc, sts)]
+    for wid, worker in doc.get("workers", {}).items():
+        bell = worker.get("doorbell", {})
+        if bell.get("attention") and any(sts.get(i) in graph.ACTIVE for i in worker.get("items", [])):
+            attention.append(_short(bell["attention"], 220))
     for iid in plan.items:
         r = recs.get(iid, {})
         if sts[iid] in graph.ACTIVE and r.get("worker") == "dead":
