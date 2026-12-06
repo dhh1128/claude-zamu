@@ -765,12 +765,12 @@ def pulse(plan: Plan, plan_dir: Path, cfg: Config, world: World,
             _message_pm(pm, world, plan.name, outcome, line)
     if pr_owed and cfg.pr_tell_workers:
         _tell_pr_news(plan, plan_dir, world, pr_owed)
+    doorbell_pass(plan, plan_dir, world)
     parked = park_due(plan, plan_dir, cfg, world)
     if notify_parks:
         for change in parked:
             _message_pm(pm, world, plan.name, change, change.partition(": ")[2])
     changes += parked
-    doorbell_pass(plan, plan_dir, world)
     return {"changes": changes, "rounds": wait_rounds(plan, plan_dir, world),
             "budget_readings": budget_readings, "admit_reading": admit_reading}
 
@@ -2623,7 +2623,7 @@ def adopt(plan: Plan, plan_dir: Path, world: World, iid: str, session: str, pane
 # --- report, mark, attach -----------------------------------------------------------------
 
 def doorbell_pass(plan: Plan, plan_dir: Path, world: World) -> None:
-    """Ring filed worker mail within zamu's own per-worker budget, then verify Codex sends.
+    """Ring filed worker mail when its composer is idle, then verify Codex sends.
 
     A reservation is durable before any keystroke. An uncertain send is never typed again;
     only the exact constant already in Codex's composer can receive one more Enter.
@@ -2758,13 +2758,10 @@ def doorbell_pass(plan: Plan, plan_dir: Path, world: World) -> None:
                 doc["workers"][wid]["doorbell"]["state"] = "submitted"
             continue
         if state not in ("empty", "exact"):
-            with store.transaction(plan_dir) as doc:
-                doc["workers"][wid]["doorbell"]["attention"] = (
-                    f"doorbell for {wid}: pane {pane} composer is busy or unreadable")
-            continue
-        attempts = [_parse(t) for t in bell.get("attempts", [])]
-        attempts = [t for t in attempts if t and now - t < dt.timedelta(hours=1)]
-        if state == "empty" and len(attempts) >= 3:
+            if state is None:
+                with store.transaction(plan_dir) as doc:
+                    doc["workers"][wid]["doorbell"]["attention"] = (
+                        f"doorbell for {wid}: pane {pane} composer is unreadable")
             continue
         with store.transaction(plan_dir) as doc:
             live = doc["workers"][wid]["doorbell"]
@@ -2775,9 +2772,9 @@ def doorbell_pass(plan: Plan, plan_dir: Path, world: World) -> None:
                 live["submit_retried"] = _iso(now)
                 live["batch_ids"] = sorted(ids)
             else:
-                live["attempts"] = [_iso(t) for t in attempts] + [_iso(now)]
                 live["state"] = "unconfirmed"
                 live["batch_ids"] = sorted(ids)
+            live.pop("attempts", None)  # old capped ledgers do not defer a new tell
             live["enter_sent"] = False
             live.pop("attention", None)
         ok = True
