@@ -379,6 +379,25 @@ def test_idle_worker_without_current_item_uses_its_worktree_repo(tmp_path):
     assert "registry_loss" not in store.read(tmp_path)["workers"]["idle"]
 
 
+def test_registry_loss_keeps_parked_worker_parked(tmp_path):
+    plan, coord = _plan(tmp_path), MissingCoord()
+    engine.adopt(plan, tmp_path, engine.World(now=lambda: NOW), "a", "worker-sid", "%7",
+                 str(tmp_path), "", engine="codex")
+    with store.transaction(tmp_path) as doc:
+        doc["items"]["a"].update(state="parked", worker="parked")
+        doc["workers"]["a"].update(worker="parked", coord_pid=1234, coord_start="proc:1")
+    world = _world(coord)
+
+    engine.pulse(plan, tmp_path, Config(), world, oracles_due=False)
+    doc = store.read(tmp_path)
+    assert doc["workers"]["a"]["worker"] == "parked"
+    assert doc["items"]["a"]["state"] == "parked"
+    assert "--session worker-sid" in doc["workers"]["a"]["registry_loss"]
+    assert engine._idle_worker_status(plan, doc["workers"]["a"], world, world.now()) == "parked"
+    with pytest.raises(engine.EngineError, match="parked"):
+        engine.assign(plan, tmp_path, world, "a", "a")
+
+
 def test_coord_dissolve_requires_confirmation():
     ok = Coord(run=lambda argv: (0, "dissolved A-TEST\n", ""))
     assert ok.ask_dissolve("/repo", "A-TEST")[0] is True

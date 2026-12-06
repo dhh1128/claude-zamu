@@ -734,7 +734,8 @@ def pulse(plan: Plan, plan_dir: Path, cfg: Config, world: World,
                 changes.append(f"worker {wid} missing from session-coord; {_repair_action(command)}")
             if command:
                 worker["registry_loss"] = command
-                worker["worker"] = "live"
+                if worker.get("worker") != "parked":
+                    worker["worker"] = "live"
             else:
                 worker.pop("registry_loss", None)
 
@@ -1103,6 +1104,8 @@ def _idle_worker_status(plan: Plan, w: dict[str, Any], world: World,
     """Ask the same liveness authorities for a worker after its last item has finished."""
     if w.get("worker") == "retired":
         return "retired"
+    if w.get("worker") == "parked":
+        return "parked"
     repo = next((plan.items[i].repo for i in w.get("items", []) if i in plan.items), "")
     repo = repo or (w.get("worktree", "") if w.get("items") or w.get("coord_pid") else "")
     live = world.coord.live_sessions(repo) if w.get("session") and repo else None
@@ -2472,12 +2475,12 @@ def assign(plan: Plan, plan_dir: Path, world: World, iid: str, wid: str, note: s
         w = doc.get("workers", {}).get(wid)
         if w is None:
             raise EngineError(f"no worker {wid!r}; register it with `zamu worker add`.")
+        if w.get("worker") == "parked":
+            raise EngineError(f"worker {wid} is parked; resume its item before assigning work.")
         status = _idle_worker_status(plan, w, world, now)
         if w.get("registry_loss"):
             raise EngineError(f"worker {wid} is missing from session-coord; "
                               f"{_repair_action(w['registry_loss'])}, then pulse before assigning.")
-        if w.get("worker") == "parked":
-            raise EngineError(f"worker {wid} is parked; resume its item before assigning work.")
         if status in ("dead", "retired") or (status == "unknown" and
                                              (w.get("worker") == "dead" or
                                               (w.get("items") and (w.get("pane") or w.get("session"))))):
