@@ -86,6 +86,11 @@ def test_codex_working_indicator_makes_empty_composer_busy():
     assert doorbell.composer("⠋ generating\n› Ask Codex to do anything\n") == "working"
     assert doorbell.composer("• Ran task\n  └ ⠋ generating\n"
                              "› Ask Codex to do anything\n") == "working"
+    assert doorbell.composer("• Working (2m • esc to interrupt)\n"
+                             "• Ran command\n› Ask Codex to do anything\n") == "working"
+    assert doorbell.composer("• Ran old command\n  ⠋ old progress\n"
+                             "• Ran new command\n"
+                             "› Ask Codex to do anything\n") == "empty"
     assert doorbell.composer("• New status\n› Ask Codex to do anything\n") == "working"
     assert doorbell.composer((Path(__file__).parent / "fixtures" /
                              "codex_wrapped_run_pane.txt").read_text()) == "empty"
@@ -218,10 +223,29 @@ def test_safety_ceiling_raises_attention_for_a_new_batch(tmp_path):
     bell = store.read(d)["workers"]["w"]["doorbell"]
     assert bell["state"] == "queued"
     assert "10 rings" in bell["attention"] and "%9" in bell["attention"]
+    w.pane_capture = lambda p: "› draft from user"
+    engine.doorbell_pass(plan, d, w)
+    assert "10 rings" in store.read(d)["workers"]["w"]["doorbell"]["attention"]
+    w.pane_capture = lambda p: "› Ask Codex to do anything"
     w.now = lambda: NOW + dt.timedelta(minutes=31)
     engine.doorbell_pass(plan, d, w)
     assert sent == [("%9", " >>> session-coord inbox"), ("%9", None)]
     assert "attention" not in store.read(d)["workers"]["w"]["doorbell"]
+
+
+def test_safety_ceiling_alert_survives_failed_later_ring(tmp_path):
+    plan, d = setup(tmp_path)
+    w, _ = world(Coord())
+    with store.transaction(d) as doc:
+        doc["workers"]["w"]["doorbell"] = {
+            "attempts": [(NOW - dt.timedelta(minutes=30)).isoformat()] * 10}
+    engine.tell(plan, d, w, "a", "need review")
+    w.now = lambda: NOW + dt.timedelta(minutes=31)
+    w.pane_send = lambda pane, text: False
+    engine.doorbell_pass(plan, d, w)
+    w.pane_capture = lambda pane: "› draft from user"
+    engine.doorbell_pass(plan, d, w)
+    assert "10 rings" in store.read(d)["workers"]["w"]["doorbell"]["attention"]
 
 
 def test_pulse_rings_deferred_mail_before_parking(tmp_path, monkeypatch):

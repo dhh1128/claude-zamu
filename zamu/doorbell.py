@@ -13,22 +13,30 @@ SPINNER = re.compile(r"[\u2800-\u28ff◐◑◒◓⟳]")
 
 def _status_before(lines: list[str], prompt: int) -> tuple[bool, str]:
     """Return whether the visible tail may still be working and its decisive line."""
+    last_output = ""
     for raw in reversed(lines[:prompt]):
         line = raw.strip()
         if not line:
             continue
+        if last_output and raw.startswith(("  ", "\t")):
+            continue  # detail from an older completed tool block is not live status
         if CODEX_BUSY.match(line) or SPINNER.search(line) or "esc to interrupt" in line:
             return True, line
         if line.startswith(("└", "↳", "Tip:")):
             continue
-        if CODEX_OUTPUT.match(line) or line.startswith("Worked for "):
+        if line.startswith("Worked for ") or line.startswith("• Worked for "):
             return False, line
+        if CODEX_OUTPUT.match(line):
+            last_output = line
+            continue  # a Working status may still be visible above a completed tool line
         if line.startswith((">_ OpenAI Codex", "~/")):
-            return False, line  # startup chrome, before any work has appeared
+            return False, last_output or line  # startup chrome, before any work has appeared
         if raw.startswith(("  ", "\t")):
             continue  # wrapped output or status detail; find its bullet above
+        if last_output:
+            continue  # older prose before the last completed tool block
         return True, line
-    return False, ""
+    return False, last_output
 
 
 def working_line(capture: str | None) -> str:
