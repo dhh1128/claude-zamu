@@ -358,6 +358,51 @@ def test_budget_unknown_page_requires_launch_opportunity_and_is_one_episode(tmp_
     assert any("budget unknown" in a for a in watch.tick(d, config.load(), world, False).attention)
 
 
+def test_known_budget_rearms_unknown_even_if_unrelated_pm_message_fails(tmp_path, monkeypatch):
+    d = _setup(tmp_path, items=1)
+    cfg = config.Config(budgets={"claude": ("quota",)})
+    clock = [T0]
+    verdict = [2]
+    monkeypatch.setattr(engine, "prepare", lambda *args, **kwargs: (_ for _ in ()).throw(
+        engine.BusyError("late refusal")))
+
+    class Coord(FakeCoord):
+        def __init__(self):
+            super().__init__()
+            self.fail = False
+
+        def msg(self, repo, target, text):
+            self.msgs.append((repo, target, text))
+            return (False, "PM unreachable") if self.fail else (True, "")
+
+    c, ran = Coord(), []
+    with store.transaction(d) as doc:
+        doc["pm"] = {"repo": str(tmp_path), "target": "pm-x", "status": "live"}
+
+    def world():
+        w = _world(c, ran)()
+        w.now = lambda: clock[0]
+        inner = w.run
+        w.run = lambda argv: (verdict[0], "{}", "unreadable") if argv[0] == "quota" else inner(argv)
+        return w
+
+    assert any("budget unknown" in a for a in watch.tick(d, cfg, world, False).attention)
+    assert store.read(d)["watch"]["budget_unknown_told"] == ["claude"]
+    clock[0] += dt.timedelta(minutes=11)
+    verdict[0] = 0
+    c.fail = True
+    with store.transaction(d) as doc:
+        doc["items"]["i0"]["report_file_errors"] = ["unrelated failure"]
+    assert any("unrelated failure" in a for a in watch.tick(d, cfg, world, False).attention)
+    assert "budget_unknown_told" not in store.read(d)["watch"]
+    clock[0] += dt.timedelta(minutes=11)
+    verdict[0] = 2
+    c.fail = False
+    with store.transaction(d) as doc:
+        doc["items"]["i0"].pop("report_file_errors")
+    assert any("budget unknown" in a for a in watch.tick(d, cfg, world, False).attention)
+
+
 def test_unknown_budget_pages_when_a_real_launch_used_that_engine(tmp_path):
     d = _setup(tmp_path, items=1)
     cfg = config.Config(budgets={"claude": ("quota",)})
@@ -778,6 +823,31 @@ def test_busy_page_goes_only_to_plan_that_would_win_the_one_slot(tmp_path):
 
     ticks = watch.cycle(None, cfg, world, False, notify=False)
     assert [t.plan for t in ticks if any('box is busy' in a for a in t.attention)] == ['high']
+
+
+def test_busy_page_suppressed_when_another_plan_holds_the_only_slot(tmp_path):
+    running = _other_plan(tmp_path, 'running')
+    _other_plan(tmp_path, 'ready')
+    with store.transaction(running) as doc:
+        doc['items']['i0'] = {'state': 'running', 'worker': 'live', 'engine': 'claude',
+                              'wid': 'running-worker'}
+    cfg = config.Config(max_workers=1, admission=('headroom',))
+    c, ran, checks = FakeCoord(), [], []
+
+    def world():
+        w = _world(c, ran)()
+        inner = w.run
+        def run(argv):
+            if argv[0] == 'headroom':
+                checks.append(1)
+                return 75, 'not now: cpu', ''
+            return inner(argv)
+        w.run = run
+        return w
+
+    ticks = watch.cycle(None, cfg, world, False, notify=False)
+    assert all(not any('box is busy' in a for a in t.attention) for t in ticks)
+    assert checks == []
 
 
 def test_reserve_beats_higher_priority_and_never_preempts(tmp_path):

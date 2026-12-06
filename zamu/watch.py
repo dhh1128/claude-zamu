@@ -247,7 +247,6 @@ def finish_tick(t: Tick, plan, plan_dir: Path, cfg: config.Config,
         if not busy or t.launched or doc.get("admission", {}).get("ok") is True:
             watch_state.pop("busy_notified_at", None)
         pages_before = {"busy": watch_state.get("busy_notified_at"),
-                        "budget": list(watch_state.get("budget_unknown_told", [])),
                         "tradeoff": watch_state.get("budget_page_episode"),
                         "budget_error": watch_state.get("budget_error_episode")}
         if (busy and choices and busy_page_allowed and not t.launched and
@@ -258,6 +257,7 @@ def finish_tick(t: Tick, plan, plan_dir: Path, cfg: config.Config,
                    for name, reading in t.budget_readings.items()
                    if name in cfg.budgets and reading.get("verdict") == "unknown"}
         told = set(watch_state.get("budget_unknown_told", [])) & set(unknown)
+        pages_before["budget"] = sorted(told)  # a known reading rearms despite unrelated delivery failure
         launched_ids = {line.split()[0] for line in t.launched}
         selected_choices = choices + [(iid, selected) for iid, selected in t.prelaunch_choices
                                       if iid in launched_ids]
