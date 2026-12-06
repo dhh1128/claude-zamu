@@ -1,0 +1,9 @@
+\x1b[1m\x1b[38;2;128;128;128m•\x1b[0m \x1b[2mWaiting for background terminal\x1b[0m \x1b[2m(25m 22s • \x1b[0;1mesc\x1b[0;2m to interrupt) · 1 background t…
+  └ TMPDIR=$PWD/.ignored/tmp nice -n 19 uv run --no-project --python 3.11 --wit…
+  └ \x1b[0;1m\x1b[38;2;243;139;168mTip:\x1b[0m Start a fresh idea with \x1b[1m\x1b[38;2;243;139;168m/new\x1b[0m; the previous session stays in history.
+
+
+\x1b[1m›\x1b[0m \x1b[2mAsk Codex to do anything\x1b[0m
+
+  \x1b[38;2;246;226;183mGPT-6-Sol high\x1b[39m · \x1b[38;2;171;223;167m~/code/me/claude-zamu/.worktrees/retire-fixes\x1b[39m · \x1b[38;2;245;194;231mRetire cache…
+\x1b[39m  \x1b[1m←\x1b[0m for agents · \x1b[1m?\x1b[0m for shortcuts                       ⚠ \x1b[38;2;196;167;103m1 warning\x1b[39m · \x1b[1mf2\x1b[0m to view

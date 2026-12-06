@@ -1,0 +1,34 @@
+\x1b[2m╭─────────────────────────────────────────────────╮\x1b[0m
+\x1b[2m│ \x1b[0;1m✨ Update available!\x1b[0m \x1b[1m0.167.2 -> 0.174.0\x1b[0;2m         │\x1b[0m
+\x1b[2m│ \x1b[0mRun npm install -g @openai/codex to update.\x1b[2m     │\x1b[0m
+\x1b[2m│                                                 │\x1b[0m
+\x1b[2m│ \x1b[0mSee full release notes:\x1b[2m                         │\x1b[0m
+\x1b[2m│ \x1b[0;4m\x1b]8;;https://github.com/openai/codex/releases/latest\x1b\https://github.com/openai/codex/releases/latest\x1b[0;2m\x1b]8;;\x1b\ │\x1b[0m
+\x1b[2m╰─────────────────────────────────────────────────╯\x1b[0m
+
+
+  >_ \x1b[1mOpenAI Codex\x1b[0;2m (v0.167.2)\x1b[0m
+     \x1b[2m~/code/me/claude-zamu/.worktrees/doorbell-pending\x1b[0m
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+\x1b[1m›\x1b[0m \x1b[2mAsk Codex to do anything\x1b[0m
+
+  GPT-6-Sol high · ~/code/me/claude-zamu/.worktrees/doorbell-pending
+  \x1b[1m←\x1b[0m for agents · \x1b[1m?\x1b[0m for shortcuts

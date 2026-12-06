@@ -11,6 +11,15 @@ from zamu.plan import parse
 
 NOW = dt.datetime(2026, 12, 6, 12, tzinfo=dt.timezone.utc)
 FIXTURE = Path(__file__).parent / "fixtures" / "codex_doorbell_pending.txt"
+IDLE_FIXTURE = Path(__file__).parent / "fixtures" / "codex_idle_pane.txt"
+WORKING_FIXTURE = Path(__file__).parent / "fixtures" / "codex_working_pane.txt"
+WAITING_FIXTURE = Path(__file__).parent / "fixtures" / "codex_waiting_terminal_pane.txt"
+DONE_FIXTURE = Path(__file__).parent / "fixtures" / "codex_completed_turn_pane.txt"
+
+
+def captured(path: Path) -> str:
+    """Restore the ANSI bytes escaped so GitHub can display the pane captures."""
+    return path.read_text().replace(r"\x1b", "\x1b")
 
 
 class Coord:
@@ -20,6 +29,9 @@ class Coord:
 
     def board(self, repo):
         return [{"session_id": "sid", "pane": "%9", "engine": "codex"}]
+
+    def live_sessions(self, repo):
+        return {"sid"}
 
     def msg(self, repo, target, text, worker=False, no_ring=False):
         self.sent.append((text, worker, no_ring))
@@ -53,6 +65,44 @@ def test_real_codex_composer_fixture_is_exact_pending_input():
     assert doorbell.composer(FIXTURE.read_text()) == "exact"
     assert doorbell.composer(FIXTURE.read_text().replace(
         ">>> session-coord inbox", "draft from user")) == "other"
+
+
+def test_real_idle_codex_pane_has_an_empty_composer():
+    assert doorbell.composer(captured(IDLE_FIXTURE)) == "empty"
+    assert doorbell.composer(captured(DONE_FIXTURE)) == "empty"
+
+
+def test_codex_working_indicator_makes_empty_composer_busy():
+    assert doorbell.composer("• Working (2m 11s • esc to interrupt)\n"
+                             "› Ask Codex to do anything\n") == "working"
+    assert doorbell.composer(captured(WORKING_FIXTURE)) == "working"
+    assert doorbell.composer(captured(WAITING_FIXTURE)) == "working"
+    assert doorbell.composer("• Working (2m 11s • esc to interrupt)\n"
+                             "  ⠋ generating\n"
+                             "› Ask Codex to do anything\n") == "working"
+    assert doorbell.composer("• Waiting for background terminal (2m • esc to interrupt)\n"
+                             "  └ task details\n"
+                             "› Ask Codex to do anything\n") == "working"
+    assert doorbell.composer("⠋ generating\n› Ask Codex to do anything\n") == "working"
+    assert doorbell.composer("• Ran task\n  └ ⠋ generating\n"
+                             "› Ask Codex to do anything\n") == "working"
+    assert doorbell.composer("• Working (2m • esc to interrupt)\n"
+                             "• Ran command\n› Ask Codex to do anything\n") == "working"
+    assert doorbell.composer("• Ran old command\n  ⠋ old progress\n"
+                             "• Ran new command\n"
+                             "› Ask Codex to do anything\n") == "empty"
+    assert doorbell.composer("  Waiting for approval\n"
+                             "› Ask Codex to do anything\n") == "working"
+    assert doorbell.composer("• Ran command\n  ordinary output\n"
+                             "› Ask Codex to do anything\n") == "empty"
+    assert doorbell.composer("~/project\n  ordinary output\n"
+                             "› Ask Codex to do anything\n") == "empty"
+    assert doorbell.composer("Worked for 1m 2s\n  final detail\n"
+                             "› Ask Codex to do anything\n") == "empty"
+    assert doorbell.composer("• New status\n› Ask Codex to do anything\n") == "working"
+    assert doorbell.composer((Path(__file__).parent / "fixtures" /
+                             "codex_wrapped_run_pane.txt").read_text()) == "empty"
+    assert doorbell.composer("›\n") is None
 
 
 def test_claude_prompt_requires_visible_idle_composer():
@@ -158,19 +208,117 @@ def test_busy_codex_capture_does_not_create_false_changed_composer_attention(tmp
     assert "attention" not in bell
 
 
-def test_cap_waits_then_rings_once_when_window_opens_if_still_unread(tmp_path):
+def test_idle_tell_rings_even_after_three_recent_ring_attempts(tmp_path):
     plan, d = setup(tmp_path)
     coord = Coord()
     w, sent = world(coord)
     with store.transaction(d) as doc:
         doc["workers"]["w"]["doorbell"] = {"attempts": [(NOW - dt.timedelta(minutes=30)).isoformat()] * 3}
-    engine.tell(plan, d, w, "a", "need review")
+    assert engine.tell(plan, d, w, "a", "need review").endswith("doorbell sent, verifying")
+    assert sent == [("%9", " >>> session-coord inbox"), ("%9", None)]
+    assert len(store.read(d)["workers"]["w"]["doorbell"]["attempts"]) == 4
+
+
+def test_safety_ceiling_raises_attention_for_a_new_batch(tmp_path):
+    plan, d = setup(tmp_path)
+    coord = Coord()
+    w, sent = world(coord)
+    with store.transaction(d) as doc:
+        doc["workers"]["w"]["doorbell"] = {
+            "attempts": [(NOW - dt.timedelta(minutes=30)).isoformat()] * 10}
+    assert engine.tell(plan, d, w, "a", "need review").endswith("doorbell needs attention")
     assert sent == []
+    bell = store.read(d)["workers"]["w"]["doorbell"]
+    assert bell["state"] == "queued"
+    assert "10 rings" in bell["attention"] and "%9" in bell["attention"]
+    w.pane_capture = lambda p: "› draft from user"
+    engine.doorbell_pass(plan, d, w)
+    assert "10 rings" in store.read(d)["workers"]["w"]["doorbell"]["attention"]
+    w.pane_capture = lambda p: "› Ask Codex to do anything"
     w.now = lambda: NOW + dt.timedelta(minutes=31)
     engine.doorbell_pass(plan, d, w)
     assert sent == [("%9", " >>> session-coord inbox"), ("%9", None)]
+    assert "attention" not in store.read(d)["workers"]["w"]["doorbell"]
+
+
+def test_safety_ceiling_alert_survives_failed_later_ring(tmp_path):
+    plan, d = setup(tmp_path)
+    w, _ = world(Coord())
+    with store.transaction(d) as doc:
+        doc["workers"]["w"]["doorbell"] = {
+            "attempts": [(NOW - dt.timedelta(minutes=30)).isoformat()] * 10}
+    engine.tell(plan, d, w, "a", "need review")
+    w.now = lambda: NOW + dt.timedelta(minutes=31)
+    w.pane_send = lambda pane, text: False
     engine.doorbell_pass(plan, d, w)
-    assert len(sent) == 2
+    w.pane_capture = lambda pane: "› draft from user"
+    engine.doorbell_pass(plan, d, w)
+    assert "10 rings" in store.read(d)["workers"]["w"]["doorbell"]["attention"]
+
+
+def test_pulse_rings_deferred_mail_before_parking(tmp_path, monkeypatch):
+    plan, d = setup(tmp_path)
+    coord = Coord()
+    w, sent = world(coord, capture="• Working (2m • esc to interrupt)\n"
+                                   "  ⠋ generating\n› Ask Codex to do anything\n")
+    assert engine.tell(plan, d, w, "a", "need review").endswith("doorbell pending")
+    w.pane_capture = lambda p: captured(IDLE_FIXTURE)
+    parked_after_ring = []
+
+    def park_due(*args, **kwargs):
+        parked_after_ring.append(list(sent))
+        return []
+
+    monkeypatch.setattr(engine, "park_due", park_due)
+    engine.pulse(plan, d, Config(), w, oracles_due=False)
+    assert sent == [("%9", " >>> session-coord inbox"), ("%9", None)]
+    assert parked_after_ring == [list(sent)]
+
+
+def test_working_tell_rings_on_first_idle_watch_pass(tmp_path):
+    plan, d = setup(tmp_path)
+    coord = Coord()
+    w, sent = world(coord, capture="• Working (2m 11s • esc to interrupt)\n"
+                                   "› Ask Codex to do anything\n")
+    assert engine.tell(plan, d, w, "a", "need review").endswith("doorbell pending")
+    assert sent == []
+    assert "attention" not in store.read(d)["workers"]["w"]["doorbell"]
+    w.pane_capture = lambda p: captured(IDLE_FIXTURE)
+    engine.doorbell_pass(plan, d, w)
+    assert sent == [("%9", " >>> session-coord inbox"), ("%9", None)]
+
+
+def test_draft_tell_rings_on_first_empty_watch_pass(tmp_path):
+    plan, d = setup(tmp_path)
+    coord = Coord()
+    w, sent = world(coord, capture="› draft from user")
+    assert engine.tell(plan, d, w, "a", "need review").endswith("doorbell pending")
+    assert sent == []
+    w.pane_capture = lambda p: "› Ask Codex to do anything"
+    engine.doorbell_pass(plan, d, w)
+    assert sent == [("%9", " >>> session-coord inbox"), ("%9", None)]
+
+
+def test_working_deferral_raises_pane_attention_after_ten_minutes(tmp_path):
+    plan, d = setup(tmp_path)
+    coord = Coord()
+    w, sent = world(coord, capture="• Unrecognised status\n› Ask Codex to do anything")
+    assert engine.tell(plan, d, w, "a", "need review").endswith("doorbell pending")
+    assert store.read(d)["workers"]["w"]["doorbell"]["working_since"] == NOW.isoformat()
+    w.now = lambda: NOW + dt.timedelta(minutes=9)
+    assert engine.tell(plan, d, w, "a", "another detail").endswith("doorbell pending")
+    assert store.read(d)["workers"]["w"]["doorbell"]["working_since"] == NOW.isoformat()
+    w.now = lambda: NOW + dt.timedelta(minutes=11)
+    engine.doorbell_pass(plan, d, w)
+    bell = store.read(d)["workers"]["w"]["doorbell"]
+    assert bell["state"] == "queued"
+    assert "%9" in bell["attention"] and "Unrecognised status" in bell["attention"]
+    assert sent == []
+    w.pane_capture = lambda p: captured(IDLE_FIXTURE)
+    engine.doorbell_pass(plan, d, w)
+    bell = store.read(d)["workers"]["w"]["doorbell"]
+    assert "working_since" not in bell and "attention" not in bell
+    assert sent == [("%9", " >>> session-coord inbox"), ("%9", None)]
 
 
 def test_cap_pending_is_dropped_when_mail_has_been_read(tmp_path):

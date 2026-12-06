@@ -268,8 +268,12 @@ def park_due(plan: Plan, plan_dir: Path, cfg: Config, world: World, *,
                     rec.get("worker") not in ("live", "starting") or not rec.get("ours") or
                     not rec.get("pane") or not rec.get("worktree")):
                 continue
-            rec.pop("park_refusal", None)
             pane = rec["pane"]
+            bell = doc.get("workers", {}).get(rec.get("wid") or iid, {}).get("doorbell", {})
+            if (bell.get("state") in ("queued", "unconfirmed", "submitted") and
+                    bell.get("pane", pane) == pane):
+                continue  # wait for the inbox pass to prove this wake was consumed
+            rec.pop("park_refusal", None)
             identity = rec.get("token") or rec.get("session")
             if not identity or world.pane_has_session(pane, identity) is not True:
                 continue
@@ -765,12 +769,12 @@ def pulse(plan: Plan, plan_dir: Path, cfg: Config, world: World,
             _message_pm(pm, world, plan.name, outcome, line)
     if pr_owed and cfg.pr_tell_workers:
         _tell_pr_news(plan, plan_dir, world, pr_owed)
+    doorbell_pass(plan, plan_dir, world)
     parked = park_due(plan, plan_dir, cfg, world)
     if notify_parks:
         for change in parked:
             _message_pm(pm, world, plan.name, change, change.partition(": ")[2])
     changes += parked
-    doorbell_pass(plan, plan_dir, world)
     return {"changes": changes, "rounds": wait_rounds(plan, plan_dir, world),
             "budget_readings": budget_readings, "admit_reading": admit_reading}
 
@@ -2623,10 +2627,11 @@ def adopt(plan: Plan, plan_dir: Path, world: World, iid: str, session: str, pane
 # --- report, mark, attach -----------------------------------------------------------------
 
 def doorbell_pass(plan: Plan, plan_dir: Path, world: World) -> None:
-    """Ring filed worker mail within zamu's own per-worker budget, then verify Codex sends.
+    """Ring filed worker mail when its composer is idle, then verify Codex sends.
 
     A reservation is durable before any keystroke. An uncertain send is never typed again;
     only the exact constant already in Codex's composer can receive one more Enter.
+    A ten-per-hour safety ceiling in this plan's worker ledger raises attention.
     """
     unread = getattr(world.coord, "unread_ids", None)
     if unread is None:
@@ -2692,6 +2697,8 @@ def doorbell_pass(plan: Plan, plan_dir: Path, world: World) -> None:
             if not ids:
                 live.pop("state", None)
                 live.pop("attention", None)
+                live.pop("ceiling_attention", None)
+                live.pop("working_since", None)
                 live.pop("rung_ids", None)
                 live.pop("batch_ids", None)
                 live.pop("submit_retried", None)
@@ -2731,7 +2738,9 @@ def doorbell_pass(plan: Plan, plan_dir: Path, world: World) -> None:
                         live["enter_sent"] = True
                         _event(plan_dir, now, iid, "doorbell_submit", pane=pane, wid=wid)
                     else:
-                        live["attention"] = f"doorbell for {wid}: Enter failed in pane {pane}"
+                        live["attention"] = "; ".join(filter(None, (
+                            live.get("ceiling_attention"),
+                            f"doorbell for {wid}: Enter failed in pane {pane}")))
             elif state == "empty" and bell.get("enter_sent") is True and not bell.get("send_failed"):
                 with store.transaction(plan_dir) as doc:
                     live = doc["workers"][wid]["doorbell"]
@@ -2740,8 +2749,10 @@ def doorbell_pass(plan: Plan, plan_dir: Path, world: World) -> None:
                     live.pop("attention", None)
             elif state == "other":
                 with store.transaction(plan_dir) as doc:
-                    doc["workers"][wid]["doorbell"]["attention"] = (
-                        f"doorbell for {wid}: pane {pane} composer changed")
+                    live = doc["workers"][wid]["doorbell"]
+                    live["attention"] = "; ".join(filter(None, (
+                        live.get("ceiling_attention"),
+                        f"doorbell for {wid}: pane {pane} composer changed")))
             elif state == "empty":
                 with store.transaction(plan_dir) as doc:
                     doc["workers"][wid]["doorbell"].setdefault(
@@ -2759,12 +2770,32 @@ def doorbell_pass(plan: Plan, plan_dir: Path, world: World) -> None:
             continue
         if state not in ("empty", "exact"):
             with store.transaction(plan_dir) as doc:
-                doc["workers"][wid]["doorbell"]["attention"] = (
-                    f"doorbell for {wid}: pane {pane} composer is busy or unreadable")
-            continue
-        attempts = [_parse(t) for t in bell.get("attempts", [])]
-        attempts = [t for t in attempts if t and now - t < dt.timedelta(hours=1)]
-        if state == "empty" and len(attempts) >= 3:
+                live = doc["workers"][wid]["doorbell"]
+                if state == "working":
+                    since = _parse(live.get("working_since", ""))
+                    if since is None:
+                        since = now
+                        live["working_since"] = _iso(now)
+                    live.setdefault("batch_ids", sorted(ids))
+                    if now - since >= dt.timedelta(minutes=10):
+                        line = doorbell.working_line(capture) or "unknown status"
+                        working_attention = (f"doorbell for {wid}: pane {pane} deferred as working "
+                                             f"for 10m; last pane line {line!r}")
+                        live["attention"] = "; ".join(filter(None, (
+                            live.get("ceiling_attention"), working_attention)))
+                    else:
+                        if live.get("ceiling_attention"):
+                            live["attention"] = live["ceiling_attention"]
+                        else:
+                            live.pop("attention", None)
+                else:
+                    live.pop("working_since", None)
+                    if state is None:
+                        live["attention"] = f"doorbell for {wid}: pane {pane} composer is unreadable"
+                    elif live.get("ceiling_attention"):
+                        live["attention"] = live["ceiling_attention"]
+                    else:
+                        live.pop("attention", None)
             continue
         with store.transaction(plan_dir) as doc:
             live = doc["workers"][wid]["doorbell"]
@@ -2775,11 +2806,19 @@ def doorbell_pass(plan: Plan, plan_dir: Path, world: World) -> None:
                 live["submit_retried"] = _iso(now)
                 live["batch_ids"] = sorted(ids)
             else:
-                live["attempts"] = [_iso(t) for t in attempts] + [_iso(now)]
+                attempts = [_parse(t) for t in live.get("attempts", [])]
+                attempts = [t for t in attempts if t and now - t < dt.timedelta(hours=1)]
+                live["attempts"] = [_iso(t) for t in attempts]
+                if len(attempts) >= 10:
+                    live["ceiling_attention"] = (f"doorbell for {wid}: safety ceiling of 10 rings "
+                                                 f"in one hour reached for pane {pane}; unread mail remains queued")
+                    live["attention"] = live["ceiling_attention"]
+                    continue
+                live["attempts"].append(_iso(now))
                 live["state"] = "unconfirmed"
                 live["batch_ids"] = sorted(ids)
             live["enter_sent"] = False
-            live.pop("attention", None)
+            live.pop("working_since", None)
         ok = True
         if state == "empty":
             ok = world.pane_send(pane, doorbell.DOORBELL)
@@ -2789,6 +2828,8 @@ def doorbell_pass(plan: Plan, plan_dir: Path, world: World) -> None:
             live = doc["workers"][wid]["doorbell"]
             if ok:
                 live.pop("send_failed", None)
+                live.pop("ceiling_attention", None)
+                live.pop("attention", None)
                 live["enter_sent"] = True
                 if engine_name != "codex":
                     live["state"] = "submitted"
@@ -2798,7 +2839,9 @@ def doorbell_pass(plan: Plan, plan_dir: Path, world: World) -> None:
                        reused=(state == "exact"))
             else:
                 live["send_failed"] = True
-                live["attention"] = f"doorbell for {wid}: send failed in pane {pane}"
+                live["attention"] = "; ".join(filter(None, (
+                    live.get("ceiling_attention"),
+                    f"doorbell for {wid}: send failed in pane {pane}")))
 
 
 def tell(plan: Plan, plan_dir: Path, world: World, item_or_wid: str, text: str) -> str:
@@ -2877,6 +2920,8 @@ def tell(plan: Plan, plan_dir: Path, world: World, item_or_wid: str, text: str) 
         owner = doc.setdefault("workers", {}).setdefault(wid, {
             "items": items, "engine": engine_name, "session": session, "pane": pane})
         live = owner.setdefault("doorbell", {})
+        if live.get("pane") and live["pane"] != (registered_pane or pane):
+            live.pop("ceiling_attention", None)
         live.update({"repo": repo, "session": matches[0]["session_id"],
                      "pane": registered_pane or pane})
         old_batch = set(live.get("batch_ids", []))
@@ -2885,10 +2930,11 @@ def tell(plan: Plan, plan_dir: Path, world: World, item_or_wid: str, text: str) 
         # can strand a wholly new unread batch without any attention.
         if ((current_ids is None and not (external_rung or external_unknown)) or
                 (old_batch and current_ids is not None and old_batch.isdisjoint(current_ids))):
-            for key in ("state", "submit_retried", "rung_ids", "batch_ids", "external_rung", "send_failed", "enter_sent"):
+            for key in ("state", "submit_retried", "rung_ids", "batch_ids", "external_rung", "send_failed", "enter_sent", "working_since"):
                 live.pop(key, None)
         if external_rung:
             live["state"] = "submitted"
+            live.pop("working_since", None)
             live["external_rung"] = True
             live["enter_sent"] = True
             live.pop("submit_retried", None)
@@ -2897,15 +2943,19 @@ def tell(plan: Plan, plan_dir: Path, world: World, item_or_wid: str, text: str) 
                 live["rung_ids"] = sorted(current_ids)
         elif external_unknown:
             live["state"] = "unconfirmed"
+            live.pop("working_since", None)
             live["enter_sent"] = True
             if current_ids is not None:
                 live["batch_ids"] = sorted(current_ids)
         elif live.get("state") not in ("unconfirmed",) and not (
                 live.get("state") == "submitted" and live.get("submit_retried")):
+            if live.get("state") != "queued":
+                live.pop("working_since", None)
             live["state"] = "queued"
             live.pop("submit_retried", None)
             live.pop("external_rung", None)
-        live.pop("attention", None)
+        if not live.get("ceiling_attention"):
+            live.pop("attention", None)
     if not external_unknown:
         doorbell_pass(plan, plan_dir, world)
     bell = store.read(plan_dir).get("workers", {}).get(wid, {}).get("doorbell", {})
