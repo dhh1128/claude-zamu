@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import datetime as dt
 import json
+from pathlib import Path
 
 import pytest
 
@@ -158,6 +159,24 @@ def test_quiet_pane_without_a_process_sample_does_not_fire(tmp_path):
     assert engine.wait_rounds(plan, tmp_path, world(at(120))) == []
 
 
+def test_background_shell_footer_blocks_quiet_round_and_parking(tmp_path):
+    capture = (Path(__file__).parent / "fixtures" / "claude_background_shell_pane.txt").read_text()
+    plan, _ = setup(tmp_path, rec=quiet_rec(2))
+    with store.transaction(tmp_path) as doc:
+        engine._quiet_panes(plan, doc, graph.states(plan, doc),
+                            engine.World(pane_activity=lambda _p: T0.timestamp(),
+                                         pane_capture=lambda _p: capture),
+                            Config(), at(31))
+    assert not any("pane quiet" in line for line in
+                   render.summary(plan, store.read(tmp_path), Config(), at(31))["attention"])
+    assert engine.wait_rounds(plan, tmp_path, world(at(31), capture=capture)) == []
+    calls = []
+    engine.park_due(plan, tmp_path, Config(park_after_minutes=30),
+                    park_world(at(31), calls, capture=capture))
+    assert graph.states(plan, store.read(tmp_path))["a"] == "running"
+    assert not any(argv[:2] == ["tmux", "kill-window"] for argv in calls)
+
+
 def test_unreadable_pane_still_fires_and_says_so(tmp_path):
     plan, _ = setup(tmp_path, rec={"waiting": "which cap?"})
     (block,) = engine.wait_rounds(plan, tmp_path, world(at(31), capture=None))
@@ -274,6 +293,38 @@ def test_wait_queued_by_the_pm_has_no_round_but_shows_on_the_board(tmp_path):
     assert engine.wait_rounds(plan, tmp_path, world(at(600))) == []
     assert render.summary(plan, store.read(tmp_path), Config(), at(600))["waits"] == [
         'a waiting 10h: "queued to land after x"']
+
+
+def test_wait_on_open_ask_has_no_round_until_the_ask_closes(tmp_path):
+    plan, _ = setup(tmp_path, rec={"waiting": "Daniel must decide A-NHA1",
+                                   "wait_target": {"kind": "ask", "value": "A-NHA1",
+                                                   "observed_open": True}})
+
+    class AskCoord:
+        opened = {"A-NHA1"}
+
+        def open_asks(self, _repo):
+            return self.opened
+
+    coord = AskCoord()
+    w = world(at(600))
+    w.coord = coord
+    assert engine.wait_rounds(plan, tmp_path, w) == []
+    assert "round" not in store.read(tmp_path)["items"]["a"]
+    assert render.summary(plan, store.read(tmp_path), Config(), at(600))["waits"] == [
+        'a waiting 10h: "Daniel must decide A-NHA1"']
+
+    coord.opened = set()
+    assert engine.wait_rounds(plan, tmp_path, w)[0].startswith("a: waiting 10h")
+
+
+def test_unreadable_ask_queue_does_not_silence_a_wait_round(tmp_path):
+    plan, _ = setup(tmp_path, rec={"waiting": "ask A-NHA1",
+                                   "wait_target": {"kind": "ask", "value": "A-NHA1",
+                                                   "observed_open": True}})
+    w = world(at(31))
+    w.coord = type("AskCoord", (), {"open_asks": lambda self, repo: None})()
+    assert engine.wait_rounds(plan, tmp_path, w)[0].startswith("a: waiting 31m")
 
 
 # --- review round 1 (glm) -----------------------------------------------------------------

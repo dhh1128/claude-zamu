@@ -96,3 +96,26 @@ def test_unsent_preview_with_quotes_fits_render_limit():
     quote = pane.last_visible_line(capture)
     assert quote is not None and len(quote) <= 80
     assert quote.startswith('(unsent input: "') and quote.endswith('…")')
+
+
+def test_dim_claude_suggestion_is_not_unsent_input():
+    capture = ("● Waiting for the shell.\n"
+               "❯\xa0\x1b[2mis it done yet?\x1b[0m\n")
+    assert pane.last_visible_line(capture) == "● Waiting for the shell."
+
+
+def test_typed_input_before_dim_suggestion_is_still_unsent():
+    capture = "❯\xa0typed words \x1b[2mautocomplete\x1b[0m\n"
+    assert pane.last_visible_line(capture) == '(unsent input: "typed words")'
+
+
+def test_dim_styled_prompt_glyph_does_not_hide_typed_input():
+    capture = "\x1b[1;2m› \x1b[0mtyped words\n"
+    assert pane.last_visible_line(capture) == '(unsent input: "typed words")'
+    assert pane.tail(capture) == ["› typed words"]
+
+
+def test_real_claude_background_shell_footer_is_working():
+    capture = (FIXTURES / "claude_background_shell_pane.txt").read_text()
+    assert pane.background_shells_running(capture)
+    assert not pane.background_shells_running("✻ Brewed for 3s · 1 shell still running\n❯\xa0\n")

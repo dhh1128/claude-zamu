@@ -1,0 +1,4 @@
+● sleep 120 is running in the background as task bcvgxtkcs. I'll report back when it finishes, in about two minutes.
+✻ Brewed for 3s · done 11:58 PM · 1 shell still running
+❯ is it done yet?
+  ⏵⏵ bypass permissions on · 1 shell · ← 5 agents · ↓ to manage

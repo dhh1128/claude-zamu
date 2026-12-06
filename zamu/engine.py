@@ -315,6 +315,11 @@ def park_due(plan: Plan, plan_dir: Path, cfg: Config, world: World, *,
                           now.timestamp() - activity >= cfg.park_after_minutes * 60)
             if not (force or reported_long or quiet_long):
                 continue
+            if quiet_long and not blocked:
+                capture = world.pane_capture(pane)
+                if ((capture is not None and pane_mod.background_shells_running(capture)) or
+                        (capture is None and rec.get("pane_shells_running"))):
+                    continue
             session = rec.get("session") if rec.get("engine", "claude") == "claude" else rec.get("codex_session")
             if rec.get("engine") == "codex" and not session:
                 session = world.codex_session(rec["worktree"], rec.get("launched", ""))
@@ -731,6 +736,8 @@ def waits(plan: Plan, doc: dict[str, Any], now: dt.datetime) -> list[dict[str, A
             kind, since = "quiet", _parse(rec["review_unread_since"])
             line = "unread mail at idle review prompt"
         elif st == "running" and rec.get("pane") and rec.get("worker") != "dead":
+            if rec.get("pane_shells_running"):
+                continue
             sample = rec.get("park_sample", {})
             activity = rec.get("pane_activity")
             idle = _parse(sample.get("since", ""))
@@ -767,10 +774,21 @@ def wait_rounds(plan: Plan, plan_dir: Path, world: World) -> list[str]:
     now = world.now()
     snap = store.read(plan_dir)
     due: dict[str, dict[str, Any]] = {}
+    ask_queues: dict[str, set[str] | None] = {}
     for w in waits(plan, snap, now) if threshold > 0 else ():
         if w["on_pm"]:
             continue  # queued by the PM itself: a round would only remind it of its own queue
-        r = snap["items"][w["item"]].get("round", {})
+        iid = w["item"]
+        rec = snap["items"][iid]
+        target = rec.get("wait_target", {})
+        if w["state"] == "waiting" and target.get("kind") == "ask":
+            repo = plan.items[iid].repo
+            if repo not in ask_queues:
+                ask_queues[repo] = world.coord.open_asks(repo)
+            opened = ask_queues[repo]
+            if opened is not None and target.get("value") in opened:
+                continue
+        r = rec.get("round", {})
         if r.get("since") == _iso(w["since"]) and r.get("state") == w["state"]:
             nxt = _parse(r.get("next", ""))
             if nxt is None or now < nxt:
@@ -779,10 +797,12 @@ def wait_rounds(plan: Plan, plan_dir: Path, world: World) -> list[str]:
             continue
         if not w["parked"]:
             # An adopted or registered worker can report waiting with no pane on record.
-            pane = snap["items"][w["item"]].get("pane")
+            pane = rec.get("pane")
             capture = world.pane_capture(pane) if pane else None
+            if w["state"] == "quiet" and capture is not None and pane_mod.background_shells_running(capture):
+                continue
             w["tail"] = pane_mod.tail(capture) if capture is not None else None
-        due[w["item"]] = w
+        due[iid] = w
     blocks = []
     with store.transaction(plan_dir) as doc:
         current = {w["item"]: w for w in (waits(plan, doc, now) if threshold > 0 else ())}
@@ -794,6 +814,11 @@ def wait_rounds(plan: Plan, plan_dir: Path, world: World) -> list[str]:
             if cur is None or cur["since"] != w["since"] or cur["state"] != w["state"]:
                 continue
             rec = doc["items"][iid]
+            target = rec.get("wait_target", {})
+            if w["state"] == "waiting" and target.get("kind") == "ask":
+                opened = ask_queues.get(plan.items[iid].repo)
+                if opened is not None and target.get("value") in opened:
+                    continue
             old = rec.get("round", {})
             same = old.get("since") == _iso(w["since"]) and old.get("state") == w["state"]
             count = old.get("count", 0) + 1 if same else 1
@@ -1199,6 +1224,13 @@ def _quiet_panes(plan: Plan, doc: dict[str, Any], sts: dict[str, str], world: Wo
                 rec["pane_activity"] = t
             if t is not None and (now.timestamp() - t) / 60 >= cfg.pane_quiet_minutes:
                 capture = world.pane_capture(rec["pane"])
+                if capture is None:
+                    rec.pop("pane_shells_running", None)
+                else:
+                    rec["pane_shells_running"] = pane_mod.background_shells_running(capture)
+                if rec.get("pane_shells_running"):
+                    rec.pop("pane_quote", None)
+                    continue
                 quote = pane_mod.last_visible_line(capture) if capture is not None else None
                 if quote:
                     rec["pane_quote"] = quote
@@ -1206,6 +1238,7 @@ def _quiet_panes(plan: Plan, doc: dict[str, Any], sts: dict[str, str], world: Wo
                     rec.pop("pane_quote", None)
             else:
                 rec.pop("pane_quote", None)
+                rec.pop("pane_shells_running", None)
 
 
 def _ready_since(plan: Plan, doc: dict[str, Any], sts: dict[str, str], now: dt.datetime) -> None:

@@ -11,6 +11,7 @@ CODEX_FOOTER = re.compile(r"^[\w.-]+(?:\s+[\w.-]+)?\s+·\s+(?:~|/)[^·]+\s+·")
 CODEX_WORKING = re.compile(r"^•\s+Working\s+\([^)]*\)")
 CODEX_DONE = re.compile(r"^Worked for \d.*\s+•\s+\d{1,2}:\d{2}$")
 CONTEXT_LEFT = re.compile(r"^\d+% context left$")
+SHELL_COUNT = re.compile(r"(?:^|·)\s*[1-9]\d*\s+shells?(?:\s+still running)?\s*(?:·|$)")
 INPUT_PREVIEW = 60
 MAX_QUOTE = 80
 UNSENT_PREFIX = '(unsent input: "'
@@ -43,7 +44,18 @@ def _preview_input(parts: list[str]) -> str | None:
 
 def last_visible_line(capture: str) -> str | None:
     """Skip Claude and Codex borders, prompts, and status chrome."""
-    raw_lines = [ANSI.sub("", raw) for raw in capture.splitlines()]
+    raw_lines = []
+    prompt = False
+    for raw in capture.splitlines():
+        bare = ANSI.sub("", raw)
+        line = bare.strip().strip(BOX + " ").strip()
+        if line.startswith(("❯", "›")):
+            prompt = True
+        elif prompt and not bare.startswith(("  ", "\t")) and line:
+            prompt = False
+        if prompt:
+            raw = _drop_prompt_faint(raw) if line.startswith(("❯", "›")) else _drop_faint(raw)
+        raw_lines.append(ANSI.sub("", raw))
     lines = [raw.strip().strip(BOX + " ").strip() for raw in raw_lines]
     indented = [raw.startswith(("  ", "\t")) for raw in raw_lines]
 
@@ -88,6 +100,16 @@ def last_visible_line(capture: str) -> str | None:
     return _last_worker_line(lines, skip)
 
 
+def background_shells_running(capture: str) -> bool:
+    """Read Claude Code's current footer, not an old completion line above it."""
+    footer = ""
+    for raw in capture.splitlines():
+        line = ANSI.sub("", raw).strip()
+        if line.startswith("⏵⏵"):
+            footer = line
+    return bool(SHELL_COUNT.search(footer))
+
+
 def _last_worker_line(lines: list[str], skip: set[int]) -> str | None:
     for i in range(len(lines) - 1, -1, -1):
         line = lines[i]
@@ -119,8 +141,8 @@ def _faint_after(params: str, faint: bool) -> bool:
     return faint
 
 
-def _drop_faint(raw: str) -> str:
-    out, faint, pos = [], False, 0
+def _drop_faint(raw: str, faint: bool = False) -> str:
+    out, pos = [], 0
     for m in SGR.finditer(raw):
         if not faint:
             out.append(raw[pos:m.start()])
@@ -130,6 +152,19 @@ def _drop_faint(raw: str) -> str:
     if not faint:
         out.append(raw[pos:])
     return "".join(out)
+
+
+def _drop_prompt_faint(raw: str) -> str:
+    """Keep the prompt glyph even when its own styling includes SGR 2."""
+    at = min(i for i in (raw.find("❯"), raw.find("›")) if i >= 0)
+    end = at + 1
+    while end < len(raw) and raw[end] in (" ", "\xa0"):
+        end += 1
+    prefix = raw[:end]
+    faint = False
+    for m in SGR.finditer(prefix):
+        faint = _faint_after(m.group(1), faint)
+    return prefix + _drop_faint(raw[end:], faint)
 
 
 TAIL_LINES = 15
@@ -148,7 +183,7 @@ def tail(capture: str, n: int = TAIL_LINES) -> list[str]:
     for raw in capture.splitlines():
         bare = ANSI.sub("", raw).strip().strip(BOX + " ")
         if bare.startswith(("❯", "›")):
-            raw = _drop_faint(raw)
+            raw = _drop_prompt_faint(raw)
             if not ANSI.sub("", raw).strip().strip(BOX + " ")[1:].strip():
                 continue
         line = ANSI.sub("", raw).rstrip()
