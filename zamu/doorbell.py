@@ -14,6 +14,12 @@ SPINNER = re.compile(r"[\u2800-\u28ff◐◑◒◓⟳]")
 def _status_before(lines: list[str], prompt: int) -> tuple[bool, str]:
     """Return whether the visible tail may still be working and its decisive line."""
     last_output = ""
+    parents = []
+    parent = ""
+    for raw in lines[:prompt]:
+        if raw.strip() and not raw.startswith(("  ", "\t")):
+            parent = raw.strip()
+        parents.append(parent)
     for index in range(prompt - 1, -1, -1):
         raw = lines[index]
         line = raw.strip()
@@ -33,10 +39,7 @@ def _status_before(lines: list[str], prompt: int) -> tuple[bool, str]:
         if line.startswith((">_ OpenAI Codex", "~/")):
             return False, last_output or line  # startup chrome, before any work has appeared
         if raw.startswith(("  ", "\t")):
-            parent = next((lines[above].strip() for above in range(index - 1, -1, -1)
-                           if lines[above].strip() and
-                           not lines[above].startswith(("  ", "\t"))), "")
-            if CODEX_OUTPUT.match(parent) or parent.startswith(
+            if CODEX_OUTPUT.match(parents[index]) or parents[index].startswith(
                     ("Worked for ", ">_ OpenAI Codex", "~/")):
                 continue  # detail of completed output or startup chrome
             return True, line  # unknown indented status without a completed parent
