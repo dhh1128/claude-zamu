@@ -128,7 +128,7 @@ zamu resume <id> --unblocked "why"   PM clears a wait with no named ask
 zamu adopt <id> --session <sid>   take on a worker started by hand
 zamu worker add <wid> --engine codex|subagent|claude [--pane] [--session]
 zamu worker list              show registered workers and their last checked status
-zamu worker retire <wid>      close an idle worker's proven window and clean worktree; keep its branch
+zamu worker retire <wid> [--keep-worktree]   close an idle worker's proven window; remove its clean worktree unless kept; keep its branch
 zamu assign <id> <wid>      give an item to a registered worker; prints its brief
 zamu tell [--plan <p>] <item|wid> "<text>"   file mail for its recorded worker and ring its pane
 zamu verify <id> [--ok EVIDENCE | --fail WHY]   after a pin moved

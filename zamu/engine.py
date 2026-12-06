@@ -16,6 +16,7 @@ import os
 import re
 import shlex
 import subprocess
+import time
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any, Callable
@@ -76,6 +77,8 @@ class World:
     #: The tool sources a plan depends on (deps.discover by default), for dependency drift.
     dep_sources: "Callable[[Plan], list[deps_mod.Source]] | None" = None
     which: Callable[[str], "str | None"] = deps_mod.default_which
+    monotonic: Callable[[], float] = time.monotonic
+    sleep: Callable[[float], None] = time.sleep
 
 
 class EngineError(RuntimeError):
@@ -2034,9 +2037,21 @@ _ENVS = {".venv": {"bin", "lib", "lib64", "include", "share", "Scripts", "Lib", 
          "node_modules": None, ".tox": None, ".nox": None}
 
 
-def _regenerable(path: str) -> bool:
+def _regenerable(path: str, tree: str = "") -> bool:
     """An ignored path that a build or zamu itself recreates, so losing it costs nothing."""
     parts = [x for x in path.rstrip("/").split("/") if x]
+    if tree:
+        signature = b"Signature: 8a477f597d28d172789f06886806bc55"
+        for i in range(1, len(parts) + 1):
+            directory = Path(tree).joinpath(*parts[:i])
+            tag = directory / "CACHEDIR.TAG"
+            try:
+                if not tag.is_symlink():
+                    with tag.open("rb") as source:
+                        if source.readline(256).rstrip(b"\r\n") == signature:
+                            return True
+            except OSError:
+                pass
     if path.endswith((".pyc", ".pyo")) or any(x in _CACHES or x.endswith(".egg-info")
                                                 for x in parts[:-1]):
         return True
@@ -2076,8 +2091,9 @@ def worker_park(plan: Plan, plan_dir: Path, world: World, wid: str) -> str:
     return changes[0]
 
 
-def worker_retire(plan: Plan, plan_dir: Path, world: World, wid: str) -> str:
-    """Close an idle worker's pane and clean linked worktree, keeping its branch and record."""
+def worker_retire(plan: Plan, plan_dir: Path, world: World, wid: str,
+                  keep_worktree: bool = False) -> str:
+    """Close an idle worker's pane; remove its clean linked tree unless told to keep it."""
     def run(argv: list[str]) -> tuple[int, str, str]:
         try:
             return world.run(argv)
@@ -2098,7 +2114,7 @@ def worker_retire(plan: Plan, plan_dir: Path, world: World, wid: str) -> str:
             raise EngineError(f"worker {wid} has active item(s) {', '.join(active)}; finish them first.")
         tree = w.get("worktree", "")
         repo = next((plan.items[i].repo for i in w.get("items", []) if i in plan.items), "")
-        if tree and Path(tree).exists():
+        if tree and Path(tree).exists() and not keep_worktree:
             if any(other != wid and Path(rec.get("worktree", "")).resolve() == Path(tree).resolve()
                    for other, rec in doc.get("workers", {}).items()
                    if rec.get("worktree") and rec.get("worker") != "retired"):
@@ -2143,7 +2159,7 @@ def worker_retire(plan: Plan, plan_dir: Path, world: World, wid: str) -> str:
             if rc != 0:
                 raise EngineError(f"cannot inspect worker {wid}'s tree: {err.strip()}")
             kept = [line[3:] for line in out.splitlines()
-                    if line.startswith("!! ") and not _regenerable(line[3:])
+                    if line.startswith("!! ") and not _regenerable(line[3:], tree)
                     and not line[3:].startswith(".zamu/discoveries")]
             if kept:
                 shown = ", ".join(kept[:5]) + (f" and {len(kept) - 5} more" if len(kept) > 5 else "")
@@ -2152,7 +2168,7 @@ def worker_retire(plan: Plan, plan_dir: Path, world: World, wid: str) -> str:
         pane = w.get("pane", "")
         identity = (w.get("token") if w.get("ours") else "") or w.get("session", "")
         owned = world.pane_has_session(pane, identity) if pane and identity else None
-        if tree and Path(tree).exists() and owned is not True:
+        if tree and Path(tree).exists() and not keep_worktree and owned is not True:
             # Closing a proven window ends the session in it. Without that, nothing here would
             # end a session still working in the tree, so removing the tree pulls the floor from
             # under it -- a PM that registered itself as its own worker did exactly this.
@@ -2166,7 +2182,7 @@ def worker_retire(plan: Plan, plan_dir: Path, world: World, wid: str) -> str:
                 if sid in live:
                     raise EngineError(f"worker {wid}'s session {sid[:8]} is still running; end it, or "
                                       "move it out of the worktree, before retiring.")
-        if tree and Path(tree).exists():
+        if tree and Path(tree).exists() and not keep_worktree:
             # Any process working in the tree loses its floor when the tree goes, except the
             # proven window's own, which closing the window ends anyway. An unreadable process
             # table proves nothing, so it refuses rather than reading as "nobody there".
@@ -2200,26 +2216,37 @@ def worker_retire(plan: Plan, plan_dir: Path, world: World, wid: str) -> str:
             elif world.pane_exists(pane) is not False:
                 raise EngineError(f"cannot prove pane {pane} still belongs to worker {wid}; "
                                   "close it manually before retiring.")
-        if tree and Path(tree).exists() and window_closed:
+        if tree and Path(tree).exists() and window_closed and not keep_worktree:
             # A child that ignores hangup outlives its window, so the spared pane processes are
             # checked again once the window is gone. The window stays closed; the tree stays.
-            table = world.scan()
-            left = [p for p in (table or []) if procs_mod.under(p.path, str(Path(tree).resolve()))]
+            deadline = world.monotonic() + 3
+            while True:
+                table = world.scan()
+                left = [p for p in (table or []) if procs_mod.under(p.path, str(Path(tree).resolve()))]
+                if table is None or not left or world.monotonic() >= deadline:
+                    break
+                remaining = deadline - world.monotonic()
+                if remaining <= 0:
+                    break
+                world.sleep(min(0.1, remaining))
             if table is None or left:
                 who = ", ".join(f"{p.pid} ({p.cmd.split()[0] if p.cmd else '?'})" for p in left[:5])
                 raise EngineError(f"closed worker {wid}'s window, but "
                                   + (f"{who} still works inside its worktree" if left else
                                      "the process table could not be read afterwards")
                                   + "; kept the tree. Retire again once that has ended.")
-        if tree and Path(tree).exists():
+        if tree and Path(tree).exists() and not keep_worktree:
             rc, out, err = run(["git", "-C", main, "worktree", "remove", tree])
             if rc != 0:
                 raise EngineError(f"could not remove worker {wid}'s worktree: {(err or out).strip()}")
             tree_removed = True
         w["worker"] = "retired"
         w["retired_at"] = _iso(world.now())
-        _event(plan_dir, world.now(), "", "worker-retire", wid=wid, pane=pane, worktree=tree)
-    actions = (["window closed"] if window_closed else []) + (["clean worktree removed"] if tree_removed else [])
+        _event(plan_dir, world.now(), "", "worker-retire", wid=wid, pane=pane, worktree=tree,
+               keep_worktree=keep_worktree)
+    actions = (["window closed"] if window_closed else [])
+    actions += (["clean worktree removed"] if tree_removed else [])
+    actions += (["worktree kept"] if keep_worktree and tree else [])
     return f"worker {wid} retired; {', '.join(actions) if actions else 'registry closed'}; branch kept"
 
 

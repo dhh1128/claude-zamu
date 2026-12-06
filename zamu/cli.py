@@ -448,7 +448,7 @@ def cmd_worker(args) -> int:
     if args.action == "retire":
         if not args.wid:
             raise ConfigError("`worker retire` needs an id.")
-        print(engine.worker_retire(plan, d, world(), args.wid))
+        print(engine.worker_retire(plan, d, world(), args.wid, keep_worktree=args.keep_worktree))
         return 0
     if args.action == "park":
         if not args.wid:
@@ -793,6 +793,8 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--session", help="a claude session id, for liveness via session-coord")
     s.add_argument("--pane", help="its tmux pane, for liveness via tmux")
     s.add_argument("--worktree")
+    s.add_argument("--keep-worktree", action="store_true",
+                   help="retire the worker without removing its worktree")
     s.add_argument("--note")
     s.set_defaults(func=cmd_worker)
     s = sub.add_parser("assign", help="give an item to a registered worker; prints its brief")

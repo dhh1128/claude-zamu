@@ -567,6 +567,22 @@ def test_worker_retire_command_removes_a_finished_workers_tree_and_keeps_its_bra
     assert "spare (subagent)" not in w.zamu("board").stdout
 
 
+def test_worker_retire_command_can_keep_a_dirty_worktree(w):
+    repo = w.repos / "app"
+    tree = repo / ".worktrees" / "spare"
+    tree.parent.mkdir(exist_ok=True)
+    subprocess.run(["git", "-C", str(repo), "worktree", "add", "-q", "-b", "spare", str(tree)],
+                   check=True)
+    w.zamu("worker", "add", "spare", "--engine", "subagent", "--worktree", str(tree))
+    w.zamu("assign", "app-decisions", "spare")
+    w.zamu("mark", "app-decisions", "done")
+    (tree / "peer-draft.md").write_text("in progress")
+    out = w.zamu("worker", "retire", "spare", "--keep-worktree").stdout
+    assert "worktree kept" in out
+    assert (tree / "peer-draft.md").read_text() == "in progress"
+    assert "spare (subagent)" not in w.zamu("board").stdout
+
+
 def test_a_codex_item_launches_codex_with_the_prompt_and_no_session_flag(w):
     Path(os.environ["ZAMU_CONFIG"]).write_text('[engines]\ncodex = ["codex", "--yolo"]\n')
     p = w.plan_dir / "plan.toml"

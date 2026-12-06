@@ -84,6 +84,14 @@ An idle Codex worker held 200–300 MB on Daniel's box, and four finished window
 
 **A successful pane listing proves absence, not ownership.** On tmux 3.6, `display-message -p -t %N '#{pane_pid}'` can exit successfully with empty output for a missing pane. Pane liveness now checks `list-panes -a -F '#{pane_id}'` first: an absent id after a successful listing is dead, while a failed listing, including no server, remains unknown. A present id proves a hand-started worker's pane exists, so liveness may call it live, but ownership remains unproved until its process tree carries the recorded worker token or session id. The world therefore exposes separate pane-existence and pane-ownership questions; retirement never treats an empty identity as ownership. Rejected: treating an empty or failed `display-message` as proof of absence, or a present pane id as proof of ownership, because either can lead to an unsafe retirement decision.
 
+## Retire fixes
+
+**A valid `CACHEDIR.TAG` marks a regenerable directory (2026-12-06).** Cargo's `target/` can hold ignored lock files and binaries without matching the old cache-name list, which made retirement refuse a disposable tree. Retirement now reads the standard signature from a `CACHEDIR.TAG` in an ignored path's directory or an ancestor, and treats those ignored contents as a cache. A missing or invalid tag leaves the ordinary ignored-work guard in force. Rejected: adding `target/` to the name list, because the tag is an explicit declaration that applies to other build systems too and the name alone says nothing about a hand-created directory.
+
+**Retirement gives a closed window three seconds to release its worktree.** A Claude process can remain visible for a moment after `tmux kill-window` succeeds; the immediate second scan refused retirement and forced a second command. The process check now repeats on a monotonic deadline and proceeds when the tree becomes empty. An unreadable process table still refuses immediately, and a process present at the deadline keeps the tree. Rejected: assuming `kill-window` has ended every child, because a detached child can survive it indefinitely.
+
+**`--keep-worktree` retires the worker without deleting its tree.** A peer may still be editing the same worktree after the worker finishes; requiring the tree to be clean or process-free before closing the worker held a finished slot open. With this option retirement still checks active items and pane ownership, closes a proven pane, and records the retired worker, but skips checks needed only to authorize tree removal. Rejected: force-removing a dirty tree or making a peer wait to finish its work, because neither is needed to retire the worker.
+
 ## Done can be undone (R-EPTZ)
 
 In a stack of repos pinned to each other, "done" is a claim about a set of pins. The summit re-ran ten consecutive cold starts for every milestone on each re-pin, and kept SHAs and evidence paths by hand in a narrative plan that drifted. A plan can now declare `[pins.<name>]` with a command that prints the pin's value, and items `rests_on` them. A pin that moves flags every done item resting on it as stale; a pin that moves after its `freeze` date says so. `verify` re-establishes the evidence: by rerunning the oracle, by recording a check run elsewhere (`--ok <evidence>`, for a falsifier too expensive to run in a pulse), or by reopening the item (`--fail`). A reopened item is not closed again by its oracle alone, because the oracle may be the thing that failed to notice. Evidence is recorded with the pin values it was established at. An unreadable pin is never a move.
@@ -415,6 +423,8 @@ If a Codex worker starts another Codex session in the same worktree before its o
 **Other input styling remains unverified.** The probe covered a dim suggestion and plain typed text in one Claude Code build and theme. Other styles or a capture without rendering codes are left unattributed.
 
 **Worker retirement has only been tested with real temporary git worktrees and fake tmux.** Closing a real worker window and removing its worktree have not been tried end to end on a running plan.
+
+**The retire fixes have no live Claude exit probe.** Tagged caches and `--keep-worktree` are tested with temporary git worktrees; the three-second exit grace uses a simulated process table and clock. A real Claude process's shutdown timing after a tmux window close has not been measured.
 
 **The pane listing fix has only been tested with fake tmux.** Its empty successful `display-message` response reproduces the observed tmux 3.6 behavior; a real server and pane disappearance between listing and process lookup have not been exercised.
 
