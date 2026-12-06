@@ -203,10 +203,22 @@ def test_background_shell_blocks_reported_and_forced_parking(tmp_path, rec, forc
 def test_last_shell_evidence_blocks_park_when_fresh_capture_fails(tmp_path):
     plan, _ = setup(tmp_path, rec={**quiet_rec(2), "pane_shells_running": True})
     calls = []
+    with store.transaction(tmp_path) as doc:
+        engine._quiet_panes(plan, doc, graph.states(plan, doc),
+                            engine.World(pane_activity=lambda _p: T0.timestamp(),
+                                         pane_capture=lambda _p: None),
+                            Config(), at(31))
+    assert store.read(tmp_path)["items"]["a"]["pane_shells_running"] is True
     engine.park_due(plan, tmp_path, Config(park_after_minutes=30),
                     park_world(at(31), calls, capture=None))
     assert graph.states(plan, store.read(tmp_path))["a"] == "running"
     assert not any(argv[:2] == ["tmux", "kill-window"] for argv in calls)
+    with store.transaction(tmp_path) as doc:
+        engine._quiet_panes(plan, doc, graph.states(plan, doc),
+                            engine.World(pane_activity=lambda _p: T0.timestamp(),
+                                         pane_capture=lambda _p: CAPTURE),
+                            Config(), at(32))
+    assert store.read(tmp_path)["items"]["a"]["pane_shells_running"] is False
 
 
 def test_unreadable_pane_still_fires_and_says_so(tmp_path):

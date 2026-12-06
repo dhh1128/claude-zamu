@@ -1222,9 +1222,7 @@ def _quiet_panes(plan: Plan, doc: dict[str, Any], sts: dict[str, str], world: Wo
                 rec["pane_activity"] = t
             if t is not None and (now.timestamp() - t) / 60 >= cfg.pane_quiet_minutes:
                 capture = world.pane_capture(rec["pane"])
-                if capture is None:
-                    rec.pop("pane_shells_running", None)
-                else:
+                if capture is not None:
                     rec["pane_shells_running"] = pane_mod.background_shells_running(capture)
                 if rec.get("pane_shells_running"):
                     rec.pop("pane_quote", None)
@@ -1236,7 +1234,6 @@ def _quiet_panes(plan: Plan, doc: dict[str, Any], sts: dict[str, str], world: Wo
                     rec.pop("pane_quote", None)
             else:
                 rec.pop("pane_quote", None)
-                rec.pop("pane_shells_running", None)
 
 
 def _ready_since(plan: Plan, doc: dict[str, Any], sts: dict[str, str], now: dt.datetime) -> None:
