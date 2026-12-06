@@ -40,6 +40,10 @@ def admit_line(plan: Plan, doc: dict[str, Any], now: dt.datetime) -> str:
     return f"held ({_short(plan_admit.describe(reading), 120)})"
 
 
+def budget_unknown_line(name: str, reading: dict) -> str:
+    return f"{name} budget unknown: {_short(reading.get('why', 'could not look'), 80)}"
+
+
 def summary(plan: Plan, doc: dict[str, Any], cfg: Config, now: dt.datetime) -> dict[str, Any]:
     sts = graph.states(plan, doc)
     recs = doc.get("items", {})
@@ -121,12 +125,12 @@ def summary(plan: Plan, doc: dict[str, Any], cfg: Config, now: dt.datetime) -> d
     for name in cfg.budgets:
         reading = readings.get(name, {})
         if reading.get("verdict", "unknown") == "unknown":
-            attention.append(f"{name} budget unknown: {_short(reading.get('why', 'could not look'), 80)}")
+            attention.append(budget_unknown_line(name, reading))
     episode = doc.get('budget_episode', {})
     budget_stalled = bool(cfg.budgets and engine.budget_waiting(plan, doc, cfg, readings))
     if episode.get('ask') == 'board' and budget_stalled:
         attention.append(_short(episode.get('line', 'budget trade-off needed'), 300))
-    if episode.get('error') and budget_stalled:
+    if episode.get('error'):
         attention.append(f"budget escalation failed: {_short(episode['error'], 80)}")
     for iid in engine.stalled(plan, doc, cfg, now):
         attention.append(f"{iid}: no report for {_ago(recs[iid]['last_report'], now)}")

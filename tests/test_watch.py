@@ -232,7 +232,7 @@ def test_busy_box_is_one_episode_despite_reason_changes_and_elapsed_time(tmp_pat
         w.run = lambda argv: result[0] if argv[0] == "headroom" else inner(argv)
         return w
 
-    assert len(watch.tick(d, config.load(), world, False).attention) == 1
+    assert any("box is busy" in a for a in watch.tick(d, config.load(), world, False).attention)
     result[0] = (75, "not now: memory stalled 2%", "")
     assert watch.tick(d, config.load(), world, False).attention == []
     result[0] = (75, "not now: cpu: tasks waited 43%", "")
@@ -244,7 +244,57 @@ def test_busy_box_is_one_episode_despite_reason_changes_and_elapsed_time(tmp_pat
     plan = watch.load(d / "plan.toml", "p")
     engine.mark(plan, d, engine.World(now=lambda: clock[0]), "i0", "done", "finished")
     result[0] = (75, "not now: memory stalled 3%", "")
-    assert len(watch.tick(d, config.load(), world, False).attention) == 1
+    assert any("box is busy" in a for a in watch.tick(d, config.load(), world, False).attention)
+
+
+def test_busy_episode_rearms_when_its_board_line_disappears(tmp_path):
+    d = _setup(tmp_path, items=1)
+    Path(os.environ["ZAMU_CONFIG"]).write_text('admission = ["headroom"]\n')
+    c, ran = FakeCoord(), []
+
+    def world():
+        w = _world(c, ran)()
+        inner = w.run
+        w.run = lambda argv: (75, "not now: cpu", "") if argv[0] == "headroom" else inner(argv)
+        return w
+
+    assert any("box is busy" in a for a in watch.tick(d, config.load(), world, False).attention)
+    with store.transaction(d) as doc:
+        doc["items"]["i0"] = {"state": "done"}
+    watch.tick(d, config.load(), world, False)
+    with store.transaction(d) as doc:
+        doc["items"].pop("i0")
+    assert any("box is busy" in a for a in watch.tick(d, config.load(), world, False).attention)
+
+
+def test_busy_page_is_owed_after_failed_pm_delivery(tmp_path):
+    d = _setup(tmp_path, items=1)
+    cfg = config.Config(admission=("headroom",))
+
+    class Coord(FakeCoord):
+        def __init__(self):
+            super().__init__()
+            self.fail = True
+
+        def msg(self, repo, target, text):
+            self.msgs.append((repo, target, text))
+            return (False, "PM unreachable") if self.fail else (True, "")
+
+    c, ran = Coord(), []
+    with store.transaction(d) as doc:
+        doc["pm"] = {"repo": str(tmp_path), "target": "pm-x", "status": "live"}
+
+    def world():
+        w = _world(c, ran)()
+        inner = w.run
+        w.run = lambda argv: (75, "not now: cpu", "") if argv[0] == "headroom" else inner(argv)
+        return w
+
+    assert any("box is busy" in a for a in watch.tick(d, cfg, world, False).attention)
+    assert "busy_notified_at" not in store.read(d)["watch"]
+    c.fail = False
+    assert any("box is busy" in a for a in watch.tick(d, cfg, world, False).attention)
+    assert not any("box is busy" in a for a in watch.tick(d, cfg, world, False).attention)
 
 
 def test_busy_page_requires_autolaunch_and_ready_item(tmp_path):
@@ -287,6 +337,17 @@ def test_budget_unknown_page_requires_launch_opportunity_and_is_one_episode(tmp_
     (d / "plan.toml").write_text((d / "plan.toml").read_text().replace(
         "autolaunch = false", "autolaunch = true"))
     assert any("budget unknown" in a for a in watch.tick(d, config.load(), world, False).attention)
+    original_summary = watch.render.summary
+
+    def hidden_line(*args):
+        shown = original_summary(*args)
+        shown["attention"] = [a for a in shown["attention"] if "budget unknown" not in a]
+        return shown
+
+    monkeypatch.setattr(watch.render, "summary", hidden_line)
+    watch.tick(d, config.load(), world, False)
+    monkeypatch.setattr(watch.render, "summary", original_summary)
+    assert not any("budget unknown" in a for a in watch.tick(d, config.load(), world, False).attention)
     clock[0] += dt.timedelta(minutes=11)
     assert not any("budget unknown" in a for a in watch.tick(d, config.load(), world, False).attention)
     verdict[0] = 0
@@ -295,6 +356,41 @@ def test_budget_unknown_page_requires_launch_opportunity_and_is_one_episode(tmp_
     verdict[0] = 2
     clock[0] += dt.timedelta(minutes=11)
     assert any("budget unknown" in a for a in watch.tick(d, config.load(), world, False).attention)
+
+
+def test_unknown_budget_pages_when_a_real_launch_used_that_engine(tmp_path):
+    d = _setup(tmp_path, items=1)
+    cfg = config.Config(budgets={"claude": ("quota",)})
+    c, ran = FakeCoord(), []
+
+    def world():
+        w = _world(c, ran)()
+        inner = w.run
+        w.run = lambda argv: (2, "{}", "unreadable") if argv[0] == "quota" else inner(argv)
+        return w
+
+    t = watch.tick(d, cfg, world, False)
+    assert t.launched and any("claude budget unknown" in a for a in t.attention)
+
+
+def test_unknown_budget_page_uses_the_pulse_reading_even_if_file_changes(tmp_path):
+    d = _setup(tmp_path, items=1)
+    cfg = config.Config(budgets={"claude": ("quota",)})
+    c, ran = FakeCoord(), []
+
+    def world():
+        w = _world(c, ran)()
+        inner = w.run
+        w.run = lambda argv: (2, "{}", "unreadable") if argv[0] == "quota" else inner(argv)
+        return w
+
+    t = watch.tick(d, cfg, world, False, notify=False, launch=False, finish=False)
+    assert t.budget_readings["claude"]["verdict"] == "unknown"
+    (config.home() / "budgets.json").write_text(json.dumps({
+        "claude": {"verdict": "admit", "data": {}, "at": T0.isoformat()}}))
+    plan = watch.load(d / "plan.toml", "p")
+    watch.finish_tick(t, plan, d, cfg, world(), notify=False)
+    assert any("claude budget unknown" in a for a in t.attention)
 
 
 def test_budget_wait_page_uses_episode_not_changing_figure(tmp_path, monkeypatch):
@@ -330,6 +426,74 @@ def test_budget_wait_page_uses_episode_not_changing_figure(tmp_path, monkeypatch
     watch.tick(d, cfg, world, False)
     clock[0] += dt.timedelta(minutes=2)
     assert any("waits for engine budget" in a for a in watch.tick(d, cfg, world, False).attention)
+
+
+def test_owed_budget_page_waits_for_slot_and_retries_after_failed_delivery(tmp_path):
+    d = _setup(tmp_path, items=2)
+    cfg = config.Config(max_workers=1, budgets={"claude": ("quota",)},
+                        escalate="none", budget_ask_minutes=1)
+    clock = [T0]
+
+    class Coord(FakeCoord):
+        def __init__(self):
+            super().__init__()
+            self.fail_page = True
+
+        def msg(self, repo, target, text):
+            self.msgs.append((repo, target, text))
+            if self.fail_page and "waits for engine budget" in text:
+                return False, "PM unreachable"
+            return True, ""
+
+    c, ran = Coord(), []
+    with store.transaction(d) as doc:
+        doc["pm"] = {"repo": str(tmp_path), "target": "pm-x", "status": "live"}
+
+    def world():
+        w = _world(c, ran)()
+        w.now = lambda: clock[0]
+        inner = w.run
+        w.run = lambda argv: (75, '{"figure":"spent"}', "") if argv[0] == "quota" else inner(argv)
+        return w
+
+    watch.tick(d, cfg, world, False)
+    clock[0] += dt.timedelta(minutes=2)
+    assert any("waits for engine budget" in a for a in watch.tick(d, cfg, world, False).attention)
+    assert "budget_page_episode" not in store.read(d)["watch"]
+    with store.transaction(d) as doc:
+        doc["items"]["i0"] = {"state": "running", "worker": "live", "engine": "claude",
+                              "wid": "w1"}
+    c.fail_page = False
+    assert not any("waits for engine budget" in a for a in watch.tick(d, cfg, world, False).attention)
+    with store.transaction(d) as doc:
+        doc["items"]["i0"] = {"state": "done"}
+    assert any("waits for engine budget" in a for a in watch.tick(d, cfg, world, False).attention)
+
+
+def test_budget_page_migrates_the_old_notified_key(tmp_path):
+    d = _setup(tmp_path, items=1)
+    cfg = config.Config(budgets={"claude": ("quota",)}, escalate="none",
+                        budget_ask_minutes=1)
+    clock = [T0]
+    c, ran = FakeCoord(), []
+
+    def world():
+        w = _world(c, ran)()
+        w.now = lambda: clock[0]
+        inner = w.run
+        w.run = lambda argv: (75, '{"figure":"spent"}', "") if argv[0] == "quota" else inner(argv)
+        return w
+
+    watch.tick(d, cfg, world, False)
+    clock[0] += dt.timedelta(minutes=2)
+    t = watch.tick(d, cfg, world, False, launch=False, finish=False)
+    line = store.read(d)["budget_episode"]["line"]
+    with store.transaction(d) as doc:
+        doc["watch"]["notified"] = [watch.key(line)]
+    plan = watch.load(d / "plan.toml", "p")
+    watch.finish_tick(t, plan, d, cfg, world(), notify=False)
+    assert not any("waits for engine budget" in a for a in t.attention)
+    assert store.read(d)["watch"]["budget_page_episode"] == 0
 
 
 def test_busy_page_waits_for_plan_admit_hold_to_end(tmp_path):
@@ -401,6 +565,56 @@ def test_new_plan_admit_hold_prevents_due_budget_ask_in_same_tick(tmp_path):
     assert any("waits for engine budget" in a for a in watch.tick(d, cfg, world, False).attention)
 
 
+def test_failed_budget_escalation_page_survives_pause_and_retry(tmp_path):
+    d = _setup(tmp_path, items=1)
+    cfg = config.Config(budgets={"claude": ("quota",)}, budget_ask_minutes=1)
+    clock = [T0]
+
+    class Coord(FakeCoord):
+        def __init__(self):
+            super().__init__()
+            self.asks = 0
+            self.fail_page = True
+
+        def ask_add(self, repo, tag, kind, text, depends_on=()):
+            self.asks += 1
+            return (False, "queue unavailable") if self.asks == 1 else (True, "filed")
+
+        def msg(self, repo, target, text):
+            self.msgs.append((repo, target, text))
+            if self.fail_page and "budget escalation failed" in text:
+                return False, "PM unreachable"
+            return True, ""
+
+    c, ran = Coord(), []
+    with store.transaction(d) as doc:
+        doc["pm"] = {"repo": str(tmp_path), "target": "pm-x", "status": "live"}
+
+    def world():
+        w = _world(c, ran)()
+        w.now = lambda: clock[0]
+        inner = w.run
+        w.run = lambda argv: (75, '{"figure":"spent"}', "") if argv[0] == "quota" else inner(argv)
+        return w
+
+    watch.tick(d, cfg, world, False)
+    clock[0] += dt.timedelta(minutes=2)
+    failed = watch.tick(d, cfg, world, False)
+    assert any("budget escalation failed" in a for a in failed.attention)
+    assert store.read(d)["budget_episode"]["error"] == "queue unavailable"
+    p = d / "plan.toml"
+    p.write_text(p.read_text().replace("autolaunch = true", "autolaunch = false"))
+    c.fail_page = False
+    owed = watch.tick(d, cfg, world, False)
+    assert any("budget escalation failed" in a for a in owed.attention)
+    assert "budget escalation failed" in c.msgs[-1][2]
+    p.write_text(p.read_text().replace("autolaunch = false", "autolaunch = true"))
+    recovered = watch.tick(d, cfg, world, False)
+    assert c.asks == 2
+    assert not store.read(d)["budget_episode"].get("error")
+    assert not any("budget escalation failed" in a for a in recovered.attention)
+
+
 def test_busy_box_is_not_news_without_a_free_slot(tmp_path, monkeypatch):
     monkeypatch.setenv("ZAMU_MAX_WORKERS", "1")
     d = _setup(tmp_path, autolaunch=True, items=2)
@@ -422,6 +636,22 @@ def test_busy_box_is_not_news_without_a_free_slot(tmp_path, monkeypatch):
 
     assert watch.tick(d, config.load(), world, False).attention == []
     assert checks == []
+
+
+def test_busy_page_requires_a_free_engine_slot(tmp_path):
+    d = _setup(tmp_path, items=2)
+    plan = watch.load(d / "plan.toml", "p")
+    engine.adopt(plan, d, engine.World(now=lambda: T0), "i0", "s1", "%1", "", "")
+    cfg = config.Config(admission=("headroom",), max_workers=3, engine_caps={"claude": 1})
+    c, ran = FakeCoord(), []
+
+    def world():
+        w = _world(c, ran)()
+        inner = w.run
+        w.run = lambda argv: (75, "not now: cpu", "") if argv[0] == "headroom" else inner(argv)
+        return w
+
+    assert not any("box is busy" in a for a in watch.tick(d, cfg, world, False).attention)
 
 
 def test_successful_launch_rearms_busy_episode_after_pulse_said_busy(tmp_path, monkeypatch):
@@ -532,6 +762,22 @@ def test_watch_fills_three_plans_in_priority_order(tmp_path):
     assert not store.read(low)['items'].get('i0', {}).get('state')
     assert store.read(high)['items']['i0']['state'] == 'running'
     assert store.read(middle)['items']['i0']['state'] == 'running'
+
+
+def test_busy_page_goes_only_to_plan_that_would_win_the_one_slot(tmp_path):
+    _other_plan(tmp_path, 'low')
+    _other_plan(tmp_path, 'high')
+    cfg = config.Config(max_workers=1, priority={'high': 10}, admission=('headroom',))
+    c, ran = FakeCoord(), []
+
+    def world():
+        w = _world(c, ran)()
+        inner = w.run
+        w.run = lambda argv: (75, 'not now: cpu', '') if argv[0] == 'headroom' else inner(argv)
+        return w
+
+    ticks = watch.cycle(None, cfg, world, False, notify=False)
+    assert [t.plan for t in ticks if any('box is busy' in a for a in t.attention)] == ['high']
 
 
 def test_reserve_beats_higher_priority_and_never_preempts(tmp_path):

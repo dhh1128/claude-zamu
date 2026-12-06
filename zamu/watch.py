@@ -12,8 +12,8 @@ So the watcher does the mechanical part and the PM does the judgement. Each all-
 - allocate free slots across autolaunch plans, serving reserves and priorities first;
 - turn the board's attention lines into stable keys, and message the PM through session-coord
   only about what is new since the last message: launches, items that changed state, and new
-  attention. Busy admission and unknown budgets have episode keys that clear only when the
-  underlying reading clears.
+  attention. Busy admission and unknown budgets have episode keys that clear when the
+  condition clears; the latest readings stay visible on the board.
 
 Run it as a systemd user service (`zamu service install`), one watcher for the whole box, or
 from a PM session as a background task with `--exit-on-news`, in which case it prints the news
@@ -35,14 +35,13 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable
 
-from . import budgets, config, engine, graph, plan_admit, render, store
+from . import config, engine, graph, plan_admit, render, store
 from .launch import LaunchError
 from .plan import PlanError, load
 
 DIGITS = re.compile(r"\d+")
 PR_TAIL = re.compile(r"; (worker told|tell [^;]*|`zamu prs --ack [^`]*` once handled)$")
 BUSY_LINE = "launches wait, the box is busy: "
-UNKNOWN_BUDGET = re.compile(r"^(.+) budget unknown: ")
 
 
 def key(line: str) -> str:
@@ -64,17 +63,23 @@ def _report_wait(line: str, doc: dict[str, Any]) -> bool:
     return bool(sep and rest and doc.get("items", {}).get(iid, {}).get("waiting"))
 
 
-def _launch_choices(plan, doc: dict[str, Any], cfg: config.Config) -> list[tuple[str, str]]:
+def _plan_allows_launch(plan, doc: dict[str, Any]) -> bool:
+    if not plan.autolaunch:
+        return False
+    if not plan.admit:
+        return True
+    reading = plan_admit.for_plan(plan.admit, doc.get("admit"))
+    return reading is not None and not plan_admit.held(reading)
+
+
+def _launch_choices(plan, doc: dict[str, Any], cfg: config.Config,
+                    readings: dict) -> list[tuple[str, str]]:
     """Ready items with a free slot and an engine that would launch without box pressure."""
-    if not plan.autolaunch or (plan.admit and plan_admit.held(
-            plan_admit.for_plan(plan.admit, doc.get("admit")))):
+    if not _plan_allows_launch(plan, doc):
         return []
     used, cap = engine.slots(plan, doc, cfg)
     if used >= cap:
         return []
-    readings = budgets.read() if cfg.budgets else {}
-    if readings is None:
-        readings = {name: {"verdict": "unknown"} for name in cfg.budgets}
     load = engine.engine_load(plan, doc)
     choices = []
     for iid in graph.launchable(plan, graph.states(plan, doc)):
@@ -97,6 +102,8 @@ class Tick:
     errors: list[str] = field(default_factory=list)
     #: Wait rounds: a worker each, its line and pane tail, already rationed by backoff.
     rounds: list[str] = field(default_factory=list)
+    budget_readings: dict = field(default_factory=dict)
+    prelaunch_choices: list[tuple[str, str]] = field(default_factory=list)
 
     @property
     def news(self) -> bool:
@@ -144,14 +151,12 @@ def tick(plan_dir: Path, cfg: config.Config, base_world: Callable[[], engine.Wor
         return t
     t = Tick(plan.name)
     w = world_for(store.read(plan_dir), cfg, base_world)
-    # The budget trade-off check runs during pulse. Give it this tick's plan-admit reading
-    # first, so a newly held plan cannot file an ask before launch checks its hook.
-    if plan.autolaunch:
-        engine.admit_holds(plan, plan_dir, w)
     pulsed = engine.pulse(plan, plan_dir, cfg, w, oracles_due=oracles_due,
                           notify_parks=False, notify_reports=False)
     t.changes += pulsed["changes"]
     t.rounds += pulsed.get("rounds", [])
+    t.budget_readings = pulsed.get("budget_readings", {})
+    t.prelaunch_choices = _launch_choices(plan, store.read(plan_dir), cfg, t.budget_readings)
     if oracles_due:
         # On the oracle cadence: a dozen local git reads, no fetch. CLI-only changes are logged
         # by dep_pass but do not wake the PM.
@@ -203,7 +208,7 @@ def tick(plan_dir: Path, cfg: config.Config, base_world: Callable[[], engine.Wor
 
 
 def finish_tick(t: Tick, plan, plan_dir: Path, cfg: config.Config,
-                w: engine.World, notify: bool) -> None:
+                w: engine.World, notify: bool, *, busy_page_allowed: bool = True) -> None:
 
     # The PM's own liveness is useful state, but telling that PM it is alive wakes it for no work.
     t.changes += [change for change in engine.check_pm(plan, plan_dir, cfg, w)
@@ -219,7 +224,7 @@ def finish_tick(t: Tick, plan, plan_dir: Path, cfg: config.Config,
         watch_state = doc.setdefault("watch", {})
         seen = set(watch_state.get("notified", []))
         current = {key(a): a for a in lines
-                   if not a.startswith(BUSY_LINE) and not UNKNOWN_BUDGET.match(a)
+                   if not a.startswith(BUSY_LINE) and " budget unknown: " not in a
                    and not _report_wait(a, doc)
                    and not a.startswith("budget escalation failed:")
                    and "waits for engine budget:" not in a}
@@ -237,21 +242,27 @@ def finish_tick(t: Tick, plan, plan_dir: Path, cfg: config.Config,
                 t.attention.append(a)
         watch_state["notified"] = sorted(current)
         watch_state["merge_members"] = queues
-        choices = _launch_choices(plan, doc, cfg)
-        if t.launched or doc.get("admission", {}).get("ok") is True:
-            watch_state.pop("busy_notified_at", None)
         busy = next((a for a in lines if a.startswith(BUSY_LINE)), None)
+        choices = _launch_choices(plan, doc, cfg, t.budget_readings)
+        if not busy or t.launched or doc.get("admission", {}).get("ok") is True:
+            watch_state.pop("busy_notified_at", None)
         pages_before = {"busy": watch_state.get("busy_notified_at"),
                         "budget": list(watch_state.get("budget_unknown_told", [])),
                         "tradeoff": watch_state.get("budget_page_episode"),
                         "budget_error": watch_state.get("budget_error_episode")}
-        if busy and choices and not t.launched and not watch_state.get("busy_notified_at"):
+        if (busy and choices and busy_page_allowed and not t.launched and
+                not watch_state.get("busy_notified_at")):
             t.attention.append(busy)
             watch_state["busy_notified_at"] = engine._iso(now)
-        unknown = {m.group(1): a for a in lines if (m := UNKNOWN_BUDGET.match(a))}
+        unknown = {name: render.budget_unknown_line(name, reading)
+                   for name, reading in t.budget_readings.items()
+                   if name in cfg.budgets and reading.get("verdict") == "unknown"}
         told = set(watch_state.get("budget_unknown_told", [])) & set(unknown)
-        if doc.get("admission", {}).get("ok") is not False:
-            for _, selected in choices:
+        launched_ids = {line.split()[0] for line in t.launched}
+        selected_choices = choices + [(iid, selected) for iid, selected in t.prelaunch_choices
+                                      if iid in launched_ids]
+        if doc.get("admission", {}).get("ok") is not False or launched_ids:
+            for _, selected in selected_choices:
                 if selected in unknown and selected not in told:
                     t.attention.append(unknown[selected])
                     told.add(selected)
@@ -260,17 +271,17 @@ def finish_tick(t: Tick, plan, plan_dir: Path, cfg: config.Config,
         else:
             watch_state.pop("budget_unknown_told", None)
         episode = doc.get("budget_episode", {})
-        budget_page = next((a for a in lines if "waits for engine budget:" in a), None)
-        budget_error = next((a for a in lines if a.startswith("budget escalation failed:")), None)
-        if (budget_page and plan.autolaunch and not (plan.admit and plan_admit.held(
-                plan_admit.for_plan(plan.admit, doc.get("admit")))) and
+        budget_page = (episode.get("line") if episode.get("ask") == "board" and
+                       engine.budget_waiting(plan, doc, cfg, t.budget_readings) else None)
+        budget_error = (f"budget escalation failed: {episode['error']}"
+                        if episode.get("error") else None)
+        if (budget_page and _plan_allows_launch(plan, doc) and
                 doc.get("admission", {}).get("ok") is not False and
                 watch_state.get("budget_page_episode") != episode.get("number", 0)):
-            t.attention.append(budget_page)
+            if key(budget_page) not in seen:  # a pre-upgrade watcher may have sent this line
+                t.attention.append(budget_page)
             watch_state["budget_page_episode"] = episode.get("number", 0)
-        if (budget_error and plan.autolaunch and not (plan.admit and plan_admit.held(
-                plan_admit.for_plan(plan.admit, doc.get("admit")))) and
-                watch_state.get("budget_error_episode") != episode.get("number", 0)):
+        if budget_error and watch_state.get("budget_error_episode") != episode.get("number", 0):
             t.attention.append(budget_error)
             watch_state["budget_error_episode"] = episode.get("number", 0)
         admit_told_before = watch_state.get("admit_told")
@@ -411,6 +422,7 @@ def cycle(ref: str | None, cfg: config.Config, base_world: Callable[[], engine.W
                 continue
             if any(st in graph.ACTIVE for st in graph.states(plan, doc).values()):
                 holders.append(plan.name)
+    busy_winner = _busy_page_winner(entries, cfg) if cfg.admission else None
     for d, plan, w, t in entries:
         if plan is None or w is None:
             continue
@@ -425,10 +437,30 @@ def cycle(ref: str | None, cfg: config.Config, base_world: Callable[[], engine.W
                 if winner and used >= cap:
                     wait = {iid: winner for iid in graph.launchable(plan, graph.states(plan, doc))}
                 doc['priority_wait'] = wait
-            finish_tick(t, plan, d, cfg, w, notify)
+            finish_tick(t, plan, d, cfg, w, notify,
+                        busy_page_allowed=plan.name == busy_winner if cfg.admission else True)
         except (store.StoreError, TimeoutError, OSError) as e:
             t.errors.append(str(e))
     return [t for _, _, _, t in entries]
+
+
+def _busy_page_winner(entries: list[tuple], cfg: config.Config) -> str | None:
+    """Choose the plan the global scheduler would serve first if box admission cleared."""
+    candidates = []
+    for d, plan, w, t in entries:
+        if plan is None or w is None:
+            continue
+        try:
+            doc = store.read(d)
+            choices = _launch_choices(plan, doc, cfg, t.budget_readings)
+        except (store.StoreError, OSError):
+            continue
+        own = sum(st in graph.ACTIVE for st in graph.states(plan, doc).values())
+        for iid, _ in choices:
+            since = engine._parse(doc["items"].get(iid, {}).get("ready_since", ""))
+            candidates.append((not (own < cfg.reserve.get(plan.name, 0)),
+                               -cfg.priority.get(plan.name, 0), since or w.now(), plan.name, iid))
+    return min(candidates)[3] if candidates else None
 
 
 def plan_dirs(ref: str | None) -> list[Path]:

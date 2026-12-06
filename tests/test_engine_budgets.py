@@ -234,7 +234,7 @@ def test_budget_tradeoff_waits_for_autolaunch_and_plan_admit(tmp_path):
 
 
 def test_full_machine_does_not_start_budget_tradeoff_episode(tmp_path):
-    plan = parse('[items.a]\ntitle="A"\nkind="build"\nrepo="/r"\noracle="manual"\n'
+    plan = parse('[plan]\nautolaunch=true\n[items.a]\ntitle="A"\nkind="build"\nrepo="/r"\noracle="manual"\n'
                  '[items.b]\ntitle="B"\nkind="build"\nrepo="/r"\noracle="manual"\n'
                  'engine=["codex", "claude"]\n', tmp_path / 'plan.toml')
     _old_plan, base_cfg = setup(tmp_path)
@@ -248,6 +248,7 @@ def test_full_machine_does_not_start_budget_tradeoff_episode(tmp_path):
 
 def test_busy_box_does_not_start_budget_tradeoff_episode(tmp_path):
     plan, cfg = setup(tmp_path)
+    assert plan.autolaunch
     doc = store.empty()
     doc['admission'] = {'ok': False, 'why': 'memory pressure'}
     readings = {e: {'verdict': 'not-now', 'data': {}} for e in cfg.budgets}

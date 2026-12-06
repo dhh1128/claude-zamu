@@ -458,6 +458,9 @@ def pulse(plan: Plan, plan_dir: Path, cfg: Config, world: World,
     now = world.now()
     snap = store.read(plan_dir)
     sts = graph.states(plan, snap)
+    admit_reading = (plan_admit(plan, plan_dir, world)
+                     if plan.autolaunch and plan.admit and graph.launchable(plan, sts)
+                     else None)
 
     file_reports: dict[str, tuple[str, str, int, list[int] | None, str, ReportRead | None,
                                   list[tuple[int, str, tuple | None, oracles.Verdict | None]]]] = {}
@@ -637,7 +640,8 @@ def pulse(plan: Plan, plan_dir: Path, cfg: Config, world: World,
         else:
             doc.pop("admission", None)
         if cfg.budgets:
-            changes += _budget_episode(plan, plan_dir, doc, cfg, world, now, budget_readings)
+            changes += _budget_episode(plan, plan_dir, doc, cfg, world, now, budget_readings,
+                                       admit_reading=admit_reading, admit_checked=True)
         _record_launch_holds(plan, plan_dir, doc, cfg, budget_readings, now)
         changes += _leftovers(plan, plan_dir, doc, graph.states(plan, doc), cfg, world, now)
         pm = dict(doc.get("pm", {}))
@@ -651,7 +655,8 @@ def pulse(plan: Plan, plan_dir: Path, cfg: Config, world: World,
         for change in parked:
             _message_pm(pm, world, plan.name, change, change.partition(": ")[2])
     changes += parked
-    return {"changes": changes, "rounds": wait_rounds(plan, plan_dir, world)}
+    return {"changes": changes, "rounds": wait_rounds(plan, plan_dir, world),
+            "budget_readings": budget_readings, "admit_reading": admit_reading}
 
 
 # --- wait rounds --------------------------------------------------------------------------
@@ -1125,7 +1130,9 @@ def budget_waiting(plan: Plan, doc: dict[str, Any], cfg: Config, readings: dict,
 
 
 def _budget_episode(plan: Plan, plan_dir: Path, doc: dict[str, Any], cfg: Config,
-                    world: World, now: dt.datetime, readings: dict) -> list[str]:
+                    world: World, now: dt.datetime, readings: dict,
+                    *, admit_reading: dict | None = None,
+                    admit_checked: bool = False) -> list[str]:
     waiting = budget_waiting(plan, doc, cfg, readings)
     episode = doc.setdefault("budget_episode", {})
     recovered = any(readings.get(e, {}).get("verdict") == "admit"
@@ -1155,8 +1162,10 @@ def _budget_episode(plan: Plan, plan_dir: Path, doc: dict[str, Any], cfg: Config
         episode["reset"] = _iso(earliest)
     due = any((now - _parse(item_since[iid])).total_seconds() >= cfg.budget_ask_minutes * 60
               for iid in waiting)
+    plan_admission = (admit_reading if admit_checked else
+                      admit_mod.for_plan(plan.admit, doc.get("admit")))
     if (episode.get("ask") or not due or not plan.autolaunch or
-            (plan.admit and admit_mod.held(admit_mod.for_plan(plan.admit, doc.get("admit"))))):
+            (plan.admit and (plan_admission is None or admit_mod.held(plan_admission)))):
         return []
     def figure(e: str) -> str:
         data = readings[e].get("data", {})
