@@ -2590,7 +2590,11 @@ def tell(plan: Plan, plan_dir: Path, world: World, item_or_wid: str, text: str) 
         live.update({"repo": repo, "session": matches[0]["session_id"],
                      "pane": registered_pane or pane})
         old_batch = set(live.get("batch_ids", []))
-        if old_batch and current_ids is not None and old_batch.isdisjoint(current_ids):
+        # A failed inbox peek cannot prove that a previous ring still covers this mail.
+        # Queueing may cost one extra budgeted ring, but retaining a submitted retry state
+        # can strand a wholly new unread batch without any attention.
+        if ((current_ids is None and not (external_rung or external_unknown)) or
+                (old_batch and current_ids is not None and old_batch.isdisjoint(current_ids))):
             for key in ("state", "submit_retried", "rung_ids", "batch_ids", "external_rung", "send_failed", "enter_sent"):
                 live.pop(key, None)
         if external_rung:

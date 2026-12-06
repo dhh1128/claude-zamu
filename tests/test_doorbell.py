@@ -256,6 +256,29 @@ def test_new_batch_rings_even_without_an_empty_inbox_watch_pass(tmp_path):
     assert sent[-2:] == [("%9", " >>> session-coord inbox"), ("%9", None)]
 
 
+def test_failed_tell_inbox_read_still_queues_new_batch(tmp_path):
+    plan, d = setup(tmp_path)
+
+    class FlakyCoord(Coord):
+        reads = 0
+
+        def unread_ids(self, repo, session):
+            self.reads += 1
+            return None if self.reads == 1 else set(self.ids)
+
+    coord = FlakyCoord()
+    coord.sent = [("prior", True, True)]
+    coord.ids = {"m2"}  # m1 was read after the prior exact-composer retry
+    w, sent = world(coord)
+    with store.transaction(d) as doc:
+        doc["workers"]["w"]["doorbell"] = {
+            "state": "submitted", "pane": "%9", "session": "sid", "repo": "/r",
+            "submit_retried": NOW.isoformat(), "batch_ids": ["m1"], "rung_ids": ["m1"]}
+    engine.tell(plan, d, w, "a", "new batch")
+    assert sent == [("%9", " >>> session-coord inbox"), ("%9", None)]
+    assert store.read(d)["workers"]["w"]["doorbell"]["batch_ids"] == ["m2"]
+
+
 def test_changed_composer_raises_pane_attention_without_submitting(tmp_path):
     plan, d = setup(tmp_path)
     coord = Coord()
