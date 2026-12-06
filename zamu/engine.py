@@ -1052,6 +1052,24 @@ def worker_process_owners(plan: Plan, plan_dir: Path, doc: dict[str, Any],
     return panes, claims
 
 
+def _sync_claimed_pids(doc: dict[str, Any], ps: list[procs_mod.Proc]) -> None:
+    """Keep live exact claims and observed descendants while the plan lock is held."""
+    workers = doc.get("workers", {})
+    owners = {key: wid for wid, w in workers.items() for key in w.get("claimed_pids", [])}
+    inherited = procs_mod.claim_roots(ps, owners)
+    alive = {p.key for p in ps}
+    for wid, w in workers.items():
+        if "claimed_pids" not in w:
+            continue
+        kept = [key for key in w["claimed_pids"] if key in alive]
+        kept_set = set(kept)
+        for key, root in inherited.items():
+            if owners[root] == wid and key not in kept_set:
+                kept.append(key)
+                kept_set.add(key)
+        w["claimed_pids"] = kept
+
+
 def _leftovers(plan: Plan, plan_dir: Path, doc: dict[str, Any], sts: dict[str, str], cfg: Config,
                world: World, now: dt.datetime) -> list[str]:
     ps = world.scan()
@@ -1060,17 +1078,9 @@ def _leftovers(plan: Plan, plan_dir: Path, doc: dict[str, Any], sts: dict[str, s
     t = trees(plan, doc, sts)
     epoch = now.timestamp()
     roots = world.pane_pids()
+    _sync_claimed_pids(doc, ps)
     pane_owners, claims = worker_process_owners(plan, plan_dir, doc, sts, world)
-    claim_wid = {key: wid for wid, w in doc.get("workers", {}).items()
-                 for key in w.get("claimed_pids", [])}
-    inherited = procs_mod.claim_roots(ps, claims)
-    for key, root in inherited.items():
-        wid = claim_wid.get(root)
-        if wid and key != root:
-            owned = doc["workers"][wid].setdefault("claimed_pids", [])
-            if key not in owned:
-                owned.append(key)
-    claims.update({key: claims[root] for key, root in inherited.items()})
+    claims.update({key: claims[root] for key, root in procs_mod.claim_roots(ps, claims).items()})
     found = procs_mod.analyse(ps, t, doc.get("procs", {}), epoch, cfg.idle_minutes,
                               own_pids=(os.getpid(),),
                               protected=None if roots is None else procs_mod.protected_pids(ps, roots),
@@ -2290,6 +2300,7 @@ def report(plan: Plan, plan_dir: Path, world: World, iid: str, state: str, line:
             for key in claim_keys:
                 if key not in owned:
                     owned.append(key)
+            _sync_claimed_pids(doc, ps)
         outcome = _apply_report(plan, plan_dir, doc, iid, state, line, now, verdict, evidence,
                                 world.pane(), target)
         pm = dict(doc.get("pm", {}))
@@ -2499,7 +2510,8 @@ def reap(plan: Plan, plan_dir: Path, cfg: Config, world: World, go: bool,
     ps = world.scan()
     if ps is None:
         raise EngineError("the process table cannot be read here (no /proc); nothing to reap.")
-    doc = store.read(plan_dir)
+    with store.transaction(plan_dir) as doc:
+        _sync_claimed_pids(doc, ps)
     sts = graph.states(plan, doc)
     now = world.now()
     live_by_repo: dict[str, set[str] | None] = {}

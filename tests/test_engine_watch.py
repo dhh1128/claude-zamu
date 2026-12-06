@@ -320,6 +320,58 @@ def test_claimed_child_remains_owned_after_parent_exits(tmp_path):
     assert [f["pid"] for f in store.read(tmp_path)["leftovers"]] == [81]
 
 
+def test_claimed_pids_are_pruned_as_children_exit(tmp_path):
+    plan = _setup(tmp_path)
+    root = Proc(80, 1, "/elsewhere", 10, 800, "server", "", 60)
+    child = Proc(81, 80, "/elsewhere", 10, 801, "helper", "server", 60)
+    ps = [root]
+    w = _world(T0, [], panes=[])
+    w.scan = lambda: ps
+    engine.report(plan, tmp_path, w, "a", "running", "server", claim_pids=[80])
+    ps = [root, child]
+    engine.pulse(plan, tmp_path, Config(), w)
+    assert store.read(tmp_path)["workers"]["a"]["claimed_pids"] == [root.key, child.key]
+    ps = [root]
+    engine.pulse(plan, tmp_path, Config(), w)
+    assert store.read(tmp_path)["workers"]["a"]["claimed_pids"] == [root.key]
+    new_child = replace(child, pid=82, start=802)
+    ps = [root, new_child]
+    engine.pulse(plan, tmp_path, Config(), w)
+    assert store.read(tmp_path)["workers"]["a"]["claimed_pids"] == [root.key, new_child.key]
+
+
+def test_reap_persists_observed_claimed_children_with_watcher_stopped(tmp_path):
+    plan = _setup(tmp_path)
+    root = Proc(80, 1, "/elsewhere", 10, 800, "server", "", 60)
+    child = Proc(81, 80, "/elsewhere", 10, 801, "helper", "server", 60)
+    ps = [root]
+    w = _world(T0, [], panes=[])
+    w.scan = lambda: ps
+    engine.report(plan, tmp_path, w, "a", "running", "server", claim_pids=[80])
+    ps = [root, child]
+    assert engine.reap(plan, tmp_path, Config(), w, False) == []
+    assert child.key in store.read(tmp_path)["workers"]["a"]["claimed_pids"]
+    with store.transaction(tmp_path) as doc:
+        doc["workers"]["a"]["worker"] = "retired"
+        doc["items"]["a"].update(worker="dead", state="done")
+    ps = [replace(child, ppid=1)]
+    assert any("pid 81" in line for line in engine.reap(plan, tmp_path, Config(), w, False))
+    assert store.read(tmp_path)["workers"]["a"]["claimed_pids"] == [child.key]
+
+
+def test_a_new_report_prunes_claims_for_exited_processes(tmp_path):
+    plan = _setup(tmp_path)
+    old = Proc(80, 1, "/elsewhere", 10, 800, "server", "", 60)
+    new = Proc(82, 1, "/elsewhere", 10, 802, "server", "", 60)
+    ps = [old]
+    w = _world(T0, [], panes=[])
+    w.scan = lambda: ps
+    engine.report(plan, tmp_path, w, "a", "running", "old", claim_pids=[80])
+    ps = [new]
+    engine.report(plan, tmp_path, w, "a", "running", "new", claim_pids=[82])
+    assert store.read(tmp_path)["workers"]["a"]["claimed_pids"] == [new.key]
+
+
 def test_reap_rechecks_stale_live_status_before_exempting_a_claim(tmp_path):
     plan = _setup(tmp_path)
     p = Proc(80, 1, "/elsewhere", 10, 800, "cargo test", "", 60)
