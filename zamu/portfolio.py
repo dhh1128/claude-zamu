@@ -524,10 +524,11 @@ def snapshot(cfg: Config, world: World, *, claude_projects: Path | None = None,
                           "text": f"Restart the {plan.name} PM",
                           "unblocks": sum(st not in graph.FINAL for st in sts.values()),
                           "window": _pm_window(doc, world, windows) if dashboard else _window(doc, f"{plan.name}-prj")})
-        risk = graph.risks(plan, sts, now.date())
+        local_now = now.astimezone()
+        risk = graph.risks(plan, sts, local_now)
         if dashboard:
             for r in risk:
-                detail["risks"].append({"id": f"{plan.name}/{r.item}", "over_days": max(r.over_days, (now.date() - r.due).days),
+                detail["risks"].append({"id": f"{plan.name}/{r.item}", "over_days": max(r.over_days, (local_now.date() - r.due).days),
                                         "due": r.due.isoformat(), "chain": r.chain, "overdue": r.overdue})
             for iid, it in plan.items.items():
                 rec = doc.get("items", {}).get(iid, {})
@@ -607,7 +608,7 @@ def board(data: dict[str, Any]) -> str:
                          for e, amount in sorted(p["spent"].items())) or "-"
         tick = p["last_tick"][:16] if p["last_tick"] else "?"
         risk = p["risk"]
-        risk_text = f"{risk['item']}+{risk['over_days']}d" if risk else "-"
+        risk_text = f"{risk['item']}+{graph.duration(risk['over_days'])}" if risk else "-"
         lines.append(f"{p['name']} {p['slots']}/{box['cap']} ({p['share_pct']}%) {held} RSS {rss} CPU {cpu} spent {spent}; {counts}; PM {p['pm']} auto {'on' if p['autolaunch'] else 'off'} risk {risk_text} waits {p['waits']} tick {tick}"
                      + (f"; admit: {p['admit']}" if p.get("admit") else ""))
     def short(text: str) -> str:
@@ -683,7 +684,7 @@ def dashboard(data: dict[str, Any], scope: str | None) -> str:
         lines.append("  none")
     risks = [r for r in detail["risks"] if selected(r["id"])]
     lines.append("Late:")
-    lines.extend(f"  {r['id']} {r['over_days']}d over ({r['due']}): {' → '.join(r['chain'])}" for r in risks)
+    lines.extend(f"  {r['id']} {graph.duration(r['over_days'])} over ({r['due']}): {' → '.join(r['chain'])}" for r in risks)
     if not risks:
         lines.append("  none")
     landed = [r for r in detail["landed"] if selected(r["id"])]

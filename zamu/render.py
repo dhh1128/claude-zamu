@@ -147,10 +147,10 @@ def summary(plan: Plan, doc: dict[str, Any], cfg: Config, now: dt.datetime) -> d
                              f"{it.nag_after_days:g}d)")
     for iid, bad in graph.stranded(plan, sts).items():
         attention.append(f"{iid}: stranded behind abandoned {', '.join(bad)}")
-    for rk in graph.risks(plan, sts, now.date()):
-        what = "overdue" if rk.overdue else f"{rk.over_days}d late"
+    for rk in graph.risks(plan, sts, now.astimezone()):
+        what = "overdue" if rk.overdue else f"{graph.duration(rk.over_days)} late"
         chain = "->".join(rk.chain) if len(rk.chain) > 1 else ""
-        attention.append(f"{rk.item}: {what} (due {rk.due}, needs {rk.needs_days}d"
+        attention.append(f"{rk.item}: {what} (due {rk.due}, needs {graph.duration(rk.needs_days)}"
                          + (f" via {chain}" if chain else "") + ")")
     for item, dep in graph.inverted_dues(plan):
         attention.append(f"{item}: due before its dependency {dep}")

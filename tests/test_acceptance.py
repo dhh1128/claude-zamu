@@ -19,7 +19,7 @@ import pytest
 
 import shlex
 
-from fakes import BIN, World, make_repo
+from fakes import BIN, World, git, make_repo
 
 WRAP = shlex.join(["sh", "-c", '"$@"; exec "${SHELL:-/bin/sh}" -l'])
 
@@ -680,8 +680,31 @@ def test_landing_an_item_tells_the_pm_whose_base_moved(w):
     (w.fake / "merged.txt").write_text("upstream/lib#1576\nupstream/lib#1577\n")
     w.zamu("pulse")
     w.zamu("adopt", "app-upstream", "--session", "s2")
+    app = w.repos / "app"
+    (app / "landed.txt").write_text("new base\n")
+    git("add", "landed.txt", cwd=app)
+    git("commit", "-q", "-m", "land sibling work", cwd=app)
+    git("push", "-q", "origin", "main", cwd=app)
     out = w.zamu("mark", "app-decisions", "done").stdout
     assert f"base moved for app-upstream in {w.repos / 'app'}" in out
+    assert "base moved" not in w.zamu("mark", "app-decisions", "done").stdout
+
+
+def test_manual_item_completion_does_not_claim_a_siblings_base_moved(w):
+    p = w.plan_dir / "plan.toml"
+    p.write_text(p.read_text().replace('oracle = "file:{sig}/decisions"'.format(sig=w.signals),
+                                       'oracle = "manual"'))
+    w.zamu("adopt", "app-decisions", "--session", "s1")
+    w.zamu("adopt", "app-upstream", "--session", "s2")
+    out = w.zamu("mark", "app-decisions", "done").stdout
+    assert "base moved" not in out
+
+
+def test_unreadable_origin_does_not_claim_a_siblings_base_moved(w):
+    w.zamu("adopt", "app-decisions", "--session", "s1")
+    w.zamu("adopt", "app-upstream", "--session", "s2")
+    git("remote", "set-url", "origin", str(w.tmp / "missing-origin.git"), cwd=w.repos / "app")
+    assert "base moved" not in w.zamu("mark", "app-decisions", "done").stdout
 
 
 def test_the_cap_is_the_machines_and_counts_workers_in_every_plan(w):

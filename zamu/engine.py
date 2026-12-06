@@ -591,7 +591,8 @@ def pulse(plan: Plan, plan_dir: Path, cfg: Config, world: World,
                     _event(plan_dir, now, iid, "report_file_error", detail=reason)
                 else:
                     when, state, line = parsed
-                    outcome = _apply_report(plan, plan_dir, doc, iid, state, line, when, verdict)
+                    outcome = _apply_report(plan, plan_dir, doc, iid, state, line, when, verdict,
+                                            world=world)
                     changes.append(f"{outcome}: {line}" if state in ("review", "done") + FLAGS
                                    else outcome)
                     if state in ("review", "done") + FLAGS:
@@ -627,7 +628,7 @@ def pulse(plan: Plan, plan_dir: Path, cfg: Config, world: World,
             if v.ok is True and rec.get("state") not in graph.FINAL and not rec.get("reopened"):
                 rec["state"] = "done"
                 _clear_flags(rec)
-                changes.append(f"{iid} done: {v.detail}" + _ripple(plan, doc, iid))
+                changes.append(f"{iid} done: {v.detail}" + _ripple(plan, doc, iid, world))
                 _event(plan_dir, now, iid, "oracle", ok=True, detail=v.detail)
             elif v.ok != prev:
                 _event(plan_dir, now, iid, "oracle", ok=v.ok, detail=v.detail)
@@ -958,8 +959,37 @@ def refresh_idle_workers(plan: Plan, plan_dir: Path, world: World) -> None:
         _check_idle_workers(plan, plan_dir, doc, proofs, now)
 
 
-def _ripple(plan: Plan, doc: dict[str, Any], iid: str) -> str:
-    """When an item lands, the other items in flight in its repo have a moved base."""
+def _origin_commit(repo: str, branch: str, world: World) -> str | None:
+    """Read origin's branch tip; None means git could not establish it."""
+    try:
+        rc, out, _ = world.run(["git", "-C", repo, "ls-remote", "--exit-code", "origin",
+                                f"refs/heads/{branch}"])
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    parts = out.strip().split()
+    if rc != 0 or len(parts) != 2 or parts[1] != f"refs/heads/{branch}" \
+            or not re.fullmatch(r"[0-9a-fA-F]{40,64}", parts[0]):
+        return None
+    return parts[0]
+
+
+def _base_commits(it: Item, world: World) -> dict[str, dict[str, str]]:
+    """Record each origin tip when a worker first takes an item."""
+    out = {}
+    for repo in it.repos:
+        if not Path(repo).is_dir():
+            continue
+        try:
+            branch = it.base or launch_mod.default_branch(repo, world.run)
+        except (launch_mod.LaunchError, OSError, subprocess.TimeoutExpired):
+            continue
+        if commit := _origin_commit(repo, branch, world):
+            out[repo] = {"branch": branch, "commit": commit}
+    return out
+
+
+def _ripple(plan: Plan, doc: dict[str, Any], iid: str, world: World) -> str:
+    """Name active siblings only where origin's branch tip changed since assignment."""
     mine = set(plan.items[iid].repos)
     if not mine:
         return ""
@@ -967,8 +997,20 @@ def _ripple(plan: Plan, doc: dict[str, Any], iid: str) -> str:
     hit = {}
     for o, it in plan.items.items():
         shared = mine & set(it.repos)
-        if o != iid and shared and sts[o] in graph.ACTIVE:
-            hit[o] = sorted(shared)
+        if o == iid or not shared or sts[o] not in graph.ACTIVE:
+            continue
+        rec = doc["items"].get(o, {})
+        moved = []
+        for repo in sorted(shared):
+            base = rec.get("bases", {}).get(repo, {})
+            if not base.get("branch") or not base.get("commit"):
+                continue
+            commit = _origin_commit(repo, base["branch"], world)
+            if commit is not None and commit != base["commit"]:
+                moved.append(repo)
+                base["commit"] = commit  # one notice per observed move
+        if moved:
+            hit[o] = moved
     if not hit:
         return ""
     where = sorted({r for rs in hit.values() for r in rs})
@@ -1826,6 +1868,8 @@ def commit_launch(plan: Plan, plan_dir: Path, cfg: Config, world: World,
                 raise BusyError(f"the box is busy, so {ln.item} waits to resume: {why}")
         got = launch_mod.execute(ln, world.run)
         rec = _rec(doc, ln.item)
+        if not ln.resume or not rec.get("bases"):
+            rec["bases"] = _base_commits(plan.items[ln.item], world)
         rec["engine"] = engine
         rec["tier"] = ln.tier
         rec["model"] = ln.model
@@ -2110,6 +2154,7 @@ def assign(plan: Plan, plan_dir: Path, world: World, iid: str, wid: str, note: s
     if it.kind != "build":
         raise EngineError(f"{iid} is a {it.kind} item; only build items have workers.")
     now = world.now()
+    bases = _base_commits(it, world)
     with store.transaction(plan_dir) as doc:
         w = doc.get("workers", {}).get(wid)
         if w is None:
@@ -2206,6 +2251,7 @@ def assign(plan: Plan, plan_dir: Path, world: World, iid: str, wid: str, note: s
             w["pending_worktree"] = worktree
         else:
             w.pop("pending_worktree", None)
+        rec["bases"] = bases
         if w.get("ours"):
             rec["ours"] = True
         rec.pop("reopened", None)
@@ -2327,7 +2373,8 @@ def tell(plan: Plan, plan_dir: Path, world: World, item_or_wid: str, text: str) 
 
 def _apply_report(plan: Plan, plan_dir: Path, doc: dict[str, Any], iid: str, state: str,
                   line: str, now: dt.datetime, verdict: oracles.Verdict | None,
-                  evidence: str = "", pane: str = "", target: dict[str, Any] | None = None) -> str:
+                  evidence: str = "", pane: str = "", target: dict[str, Any] | None = None,
+                  world: World | None = None) -> str:
     """Apply a command or file report while the plan transaction is held."""
     it = plan.items[iid]
     rec = _rec(doc, iid)
@@ -2346,7 +2393,8 @@ def _apply_report(plan: Plan, plan_dir: Path, doc: dict[str, Any], iid: str, sta
             rec["state"] = "done"
             rec.pop("reopened", None)
             rec.pop("stale", None)
-            outcome = f"{iid} done; oracle agrees ({verdict.detail})" + _ripple(plan, doc, iid)
+            outcome = f"{iid} done; oracle agrees ({verdict.detail})" + (
+                _ripple(plan, doc, iid, world) if world else "")
         else:
             rec["state"] = "review"
             rec["claimed_done"] = True
@@ -2425,7 +2473,7 @@ def report(plan: Plan, plan_dir: Path, world: World, iid: str, state: str, line:
             _sync_claimed_pids(doc, ps)
         _promote_pending_worktrees(doc, worktree_proofs)
         outcome = _apply_report(plan, plan_dir, doc, iid, state, line, now, verdict, evidence,
-                                world.pane(), target)
+                                world.pane(), target, world)
         pm = dict(doc.get("pm", {}))
     if state in ("review", "done") + FLAGS:
         _message_pm(pm, world, plan.name, outcome, line)
@@ -2456,7 +2504,7 @@ def mark(plan: Plan, plan_dir: Path, world: World, iid: str, state: str, note: s
         if evidence:
             _add_evidence(doc, rec, evidence, "mark", now)
         _event(plan_dir, now, iid, "mark", state=state, note=note)
-        ripple = _ripple(plan, doc, iid) if state == "done" else ""
+        ripple = _ripple(plan, doc, iid, world) if state == "done" else ""
     return f"{iid} marked {state}{ripple}"
 
 

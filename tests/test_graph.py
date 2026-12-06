@@ -81,20 +81,34 @@ def test_risk_uses_the_longest_unfinished_chain():
     p = _p()
     s = graph.states(p, _doc())
     # b needs ext(5) + a(3) + b(4) = 12 days, due 2026-11-01.
-    r = {x.item: x for x in graph.risks(p, s, dt.date(2026, 10, 25))}
-    assert r["b"].needs_days == 12 and r["b"].over_days == 5
+    r = {x.item: x for x in graph.risks(p, s, dt.datetime(2026, 10, 25))}
+    assert r["b"].needs_days == 12 and r["b"].over_days == 4
     assert r["b"].chain == ("ext", "a", "b")
     assert "a" not in r  # 8 days to 2026-11-17 is fine
     # Once ext is done, b needs 7 days: 2026-10-25 + 7 = 2026-11-01, on time.
     s = graph.states(p, _doc(ext="done"))
-    assert "b" not in {x.item for x in graph.risks(p, s, dt.date(2026, 10, 25))}
+    assert "b" not in {x.item for x in graph.risks(p, s, dt.datetime(2026, 10, 25))}
 
 
 def test_overdue_is_flagged_even_without_estimates():
     p = _p()
     s = graph.states(p, _doc())
-    r = {x.item: x for x in graph.risks(p, s, dt.date(2026, 11, 18))}
+    r = {x.item: x for x in graph.risks(p, s, dt.datetime(2026, 11, 18))}
     assert r["c"].overdue and r["d"].overdue
+
+
+def test_four_hour_estimate_is_on_time_until_less_than_four_hours_remain():
+    p = parse('''[items.short]\ntitle = "Short"\nkind = "external"\noracle = "manual"\nestimate = "4h"\ndue = 2026-11-30\n''', Path("/p/plan.toml"))
+    s = graph.states(p, _doc())
+    before = dt.datetime(2026, 11, 30, 19, 59, tzinfo=dt.timezone.utc)
+    cutoff = dt.datetime(2026, 11, 30, 20, tzinfo=dt.timezone.utc)
+    after = dt.datetime(2026, 11, 30, 20, 1, tzinfo=dt.timezone.utc)
+    assert graph.risks(p, s, before) == []
+    assert graph.risks(p, s, cutoff) == []
+    (risk,) = graph.risks(p, s, after)
+    assert risk.item == "short"
+    assert risk.needs_days == 4 / 24
+    assert 0 < risk.over_days < 1 / 24
 
 
 def test_inverted_dues():

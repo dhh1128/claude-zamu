@@ -14,8 +14,8 @@ States:
     abandoned  the plan file or a human said so; dependents are stranded, not unblocked
 
 Deadlines are a check, not a scheduler. Each item may carry `due` and `estimate`; an item is
-*at risk* when the longest chain of unfinished estimates ending at it cannot finish by its due
-date starting today. That answers "what is late" for a plan with a hard date without
+*at risk* when the longest chain of unfinished estimates ending at it cannot finish by the end
+of its due date from the given clock time. That answers "what is late" for a plan with a hard date without
 pretending to know who works on what, or when.
 """
 
@@ -90,13 +90,13 @@ def _ancestors(plan: Plan, iid: str) -> set[str]:
 class Risk:
     item: str
     due: dt.date
-    needs_days: int       # days of unfinished estimate on the longest chain ending here
-    over_days: int        # how far past `due` that chain finishes; >0 means at risk
+    needs_days: float     # days of unfinished estimate on the longest chain ending here
+    over_days: float      # how far past the end of `due` that chain finishes
     chain: tuple[str, ...] = field(default=())
     overdue: bool = False
 
 
-def risks(plan: Plan, sts: Mapping[str, str], today: dt.date) -> list[Risk]:
+def risks(plan: Plan, sts: Mapping[str, str], now: dt.datetime) -> list[Risk]:
     """Items whose due date has passed or whose dependency chain cannot finish in time."""
     memo: dict[str, tuple[float, tuple[str, ...]]] = {}
 
@@ -120,13 +120,27 @@ def risks(plan: Plan, sts: Mapping[str, str], today: dt.date) -> list[Risk]:
         if it.due is None or sts[iid] in FINAL:
             continue
         days, chain = finish(iid)
-        needs = math.ceil(days)
-        over = (today + dt.timedelta(days=needs) - it.due).days
-        overdue = today > it.due
+        deadline = dt.datetime.combine(it.due + dt.timedelta(days=1), dt.time.min,
+                                       tzinfo=now.tzinfo)
+        start = now
+        if now.tzinfo is not None:
+            start = now.astimezone(dt.timezone.utc)
+            deadline = deadline.astimezone(dt.timezone.utc)
+        over = (start + dt.timedelta(days=days) - deadline).total_seconds() / 86400
+        overdue = now.date() > it.due
         if over > 0 or overdue:
-            out.append(Risk(iid, it.due, needs, max(over, 0), chain, overdue))
+            out.append(Risk(iid, it.due, days, max(over, 0), chain, overdue))
     out.sort(key=lambda r: (not r.overdue, -r.over_days, r.due, r.item))
     return out
+
+
+def duration(days: float) -> str:
+    """Compact calendar duration for a board line, preserving sub-day estimates."""
+    if days >= 1:
+        return f"{math.ceil(days)}d"
+    if days >= 1 / 24:
+        return f"{math.ceil(days * 24)}h"
+    return f"{math.ceil(days * 1440)}m"
 
 
 def inverted_dues(plan: Plan) -> list[tuple[str, str]]:
