@@ -17,6 +17,11 @@ WAITING_FIXTURE = Path(__file__).parent / "fixtures" / "codex_waiting_terminal_p
 DONE_FIXTURE = Path(__file__).parent / "fixtures" / "codex_completed_turn_pane.txt"
 
 
+def captured(path: Path) -> str:
+    """Restore the ANSI bytes escaped so GitHub can display the pane captures."""
+    return path.read_text().replace(r"\x1b", "\x1b")
+
+
 class Coord:
     def __init__(self):
         self.ids = {"m1"}
@@ -63,15 +68,15 @@ def test_real_codex_composer_fixture_is_exact_pending_input():
 
 
 def test_real_idle_codex_pane_has_an_empty_composer():
-    assert doorbell.composer(IDLE_FIXTURE.read_text()) == "empty"
-    assert doorbell.composer(DONE_FIXTURE.read_text()) == "empty"
+    assert doorbell.composer(captured(IDLE_FIXTURE)) == "empty"
+    assert doorbell.composer(captured(DONE_FIXTURE)) == "empty"
 
 
 def test_codex_working_indicator_makes_empty_composer_busy():
     assert doorbell.composer("• Working (2m 11s • esc to interrupt)\n"
                              "› Ask Codex to do anything\n") == "working"
-    assert doorbell.composer(WORKING_FIXTURE.read_text()) == "working"
-    assert doorbell.composer(WAITING_FIXTURE.read_text()) == "working"
+    assert doorbell.composer(captured(WORKING_FIXTURE)) == "working"
+    assert doorbell.composer(captured(WAITING_FIXTURE)) == "working"
     assert doorbell.composer("• Working (2m 11s • esc to interrupt)\n"
                              "  ⠋ generating\n"
                              "› Ask Codex to do anything\n") == "working"
@@ -225,7 +230,7 @@ def test_pulse_rings_deferred_mail_before_parking(tmp_path, monkeypatch):
     w, sent = world(coord, capture="• Working (2m • esc to interrupt)\n"
                                    "  ⠋ generating\n› Ask Codex to do anything\n")
     assert engine.tell(plan, d, w, "a", "need review").endswith("doorbell pending")
-    w.pane_capture = lambda p: IDLE_FIXTURE.read_text()
+    w.pane_capture = lambda p: captured(IDLE_FIXTURE)
     parked_after_ring = []
 
     def park_due(*args, **kwargs):
@@ -246,7 +251,7 @@ def test_working_tell_rings_on_first_idle_watch_pass(tmp_path):
     assert engine.tell(plan, d, w, "a", "need review").endswith("doorbell pending")
     assert sent == []
     assert "attention" not in store.read(d)["workers"]["w"]["doorbell"]
-    w.pane_capture = lambda p: IDLE_FIXTURE.read_text()
+    w.pane_capture = lambda p: captured(IDLE_FIXTURE)
     engine.doorbell_pass(plan, d, w)
     assert sent == [("%9", " >>> session-coord inbox"), ("%9", None)]
 
@@ -277,7 +282,7 @@ def test_working_deferral_raises_pane_attention_after_ten_minutes(tmp_path):
     assert bell["state"] == "queued"
     assert "%9" in bell["attention"] and "Unrecognised status" in bell["attention"]
     assert sent == []
-    w.pane_capture = lambda p: IDLE_FIXTURE.read_text()
+    w.pane_capture = lambda p: captured(IDLE_FIXTURE)
     engine.doorbell_pass(plan, d, w)
     bell = store.read(d)["workers"]["w"]["doorbell"]
     assert "working_since" not in bell and "attention" not in bell

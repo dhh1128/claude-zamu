@@ -1,7 +1,7 @@
-[2m  Worked for 3m 59s • 03:11
-[0m
+\x1b[2m  Worked for 3m 59s • 03:11
+\x1b[0m
 
-[1m›[0m [2mAsk Codex to do anything[0m
+\x1b[1m›\x1b[0m \x1b[2mAsk Codex to do anything\x1b[0m
 
-  [38;2;246;226;183mGPT-6-Sol high[39m · [38;2;171;223;167m~/code/me/claude-zamu/.worktrees/doorbell-pending[39m · [38;2;203;166;247mDefer do…
-[39m  [1m←[0m for agents · [1m?[0m for shortcuts                       ⚠ [38;2;196;167;103m1 warning[39m · [1mf2[0m to view
+  \x1b[38;2;246;226;183mGPT-6-Sol high\x1b[39m · \x1b[38;2;171;223;167m~/code/me/claude-zamu/.worktrees/doorbell-pending\x1b[39m · \x1b[38;2;203;166;247mDefer do…
+\x1b[39m  \x1b[1m←\x1b[0m for agents · \x1b[1m?\x1b[0m for shortcuts                       ⚠ \x1b[38;2;196;167;103m1 warning\x1b[39m · \x1b[1mf2\x1b[0m to view

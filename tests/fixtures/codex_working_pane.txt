@@ -1,8 +1,8 @@
-[1m[38;2;128;128;128m•[0m [2mWorking[0m [2m(3m 47s • [0;1mesc[0;2m to interrupt)[0m
-[2m  └ [0;1m[38;2;243;139;168mTip:[0m Press [38;2;166;227;161mf3[39m to search this conversation.
+\x1b[1m\x1b[38;2;128;128;128m•\x1b[0m \x1b[2mWorking\x1b[0m \x1b[2m(3m 47s • \x1b[0;1mesc\x1b[0;2m to interrupt)\x1b[0m
+\x1b[2m  └ \x1b[0;1m\x1b[38;2;243;139;168mTip:\x1b[0m Press \x1b[38;2;166;227;161mf3\x1b[39m to search this conversation.
 
 
-[1m›[0m [2mAsk Codex to do anything[0m
+\x1b[1m›\x1b[0m \x1b[2mAsk Codex to do anything\x1b[0m
 
-  [38;2;246;226;183mGPT-6-Sol high[39m · [38;2;171;223;167m~/code/me/claude-zamu/.worktrees/doorbell-pending[39m · [38;2;203;166;247mDefer do…
-[39m  [1m←[0m for agents · [1m?[0m for shortcuts                       ⚠ [38;2;196;167;103m1 warning[39m · [1mf2[0m to view
+  \x1b[38;2;246;226;183mGPT-6-Sol high\x1b[39m · \x1b[38;2;171;223;167m~/code/me/claude-zamu/.worktrees/doorbell-pending\x1b[39m · \x1b[38;2;203;166;247mDefer do…
+\x1b[39m  \x1b[1m←\x1b[0m for agents · \x1b[1m?\x1b[0m for shortcuts                       ⚠ \x1b[38;2;196;167;103m1 warning\x1b[39m · \x1b[1mf2\x1b[0m to view
