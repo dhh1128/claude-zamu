@@ -1,0 +1,21 @@
+{
+  "command": [
+    "budget",
+    "admit",
+    "--json",
+    "--all"
+  ],
+  "source": "devenv/budget at 2026-12-06",
+  "exit_code": 2,
+  "data": {
+    "admit": null,
+    "until": null,
+    "resets_at": null,
+    "reason": "no account has a current reading",
+    "used_pct": null,
+    "workers": 1,
+    "spare_at_reset": null,
+    "more_workers": null,
+    "accounts": []
+  }
+}

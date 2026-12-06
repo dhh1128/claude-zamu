@@ -1,0 +1,41 @@
+{
+  "command": [
+    "budget",
+    "admit",
+    "--json",
+    "--all"
+  ],
+  "source": "devenv/budget at 2026-12-06",
+  "exit_code": 75,
+  "data": {
+    "admit": false,
+    "until": "2026-12-13T12:00:00+00:00",
+    "resets_at": "2026-12-13T12:00:00+00:00",
+    "reason": "claude-tessera: weekly 98% + Daniel's need 0 (straight line (profile has under a week of history)) + margin 5 + 1 worker(s) x 3.0 = 106 > 100",
+    "used_pct": 98.0,
+    "workers": 1,
+    "spare_at_reset": 2.0,
+    "more_workers": 0,
+    "accounts": [
+      {
+        "account": "claude-tessera",
+        "admit": false,
+        "reason": "weekly 98% + Daniel's need 0 (straight line (profile has under a week of history)) + margin 5 + 1 worker(s) x 3.0 = 106 > 100",
+        "until": "2026-12-13T12:00:00+00:00",
+        "used_pct": 98.0,
+        "resets_at": "2026-12-13T12:00:00+00:00",
+        "workers": 1,
+        "margin": 5,
+        "need_pts": 0.0,
+        "worker_pts": 3,
+        "hours_to_reset": 168.0,
+        "spare_at_reset": 2.0,
+        "more_workers": 0,
+        "profile_weeks": 0.0,
+        "projected_at_reset": 98.0,
+        "projected_linear": 98.0,
+        "five_hour_pct": null
+      }
+    ]
+  }
+}

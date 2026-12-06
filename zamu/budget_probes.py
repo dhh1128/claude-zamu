@@ -213,11 +213,13 @@ def claude(projects: Path, threshold: float, allowance: float | None, now: dt.da
                    "figure": figure})
 
 
-def claude_meter() -> tuple[int, dict]:
+def claude_meter() -> tuple[int, dict] | None:
     """Ask devenv's budget for the machine-wide background-worker verdict."""
     command = ["budget", "admit", "--json", "--all"]
     try:
         process = subprocess.run(command, capture_output=True, text=True, timeout=30)
+    except FileNotFoundError:
+        return None  # older installations can still use a calibrated transcript estimate
     except (OSError, subprocess.TimeoutExpired) as e:
         return 2, {"reason": f"Claude budget meter unavailable: {e}"}
     try:
@@ -225,10 +227,12 @@ def claude_meter() -> tuple[int, dict]:
         if not isinstance(data, dict):
             raise ValueError("stdout is not a JSON object")
     except (ValueError, TypeError) as e:
-        return 2, {"reason": f"Claude budget meter unreadable: {e}"}
-    if process.returncode not in (0, 75, 2):
-        return 2, {"reason": data.get("reason") or process.stderr.strip() or
-                   f"Claude budget meter exited {process.returncode}"}
+        detail = process.stderr.strip() or str(e)
+        return 2, {"reason": f"Claude budget meter unreadable: {detail}"}
+    admitted = data.get("admit")
+    expected = 0 if admitted is True else 75 if admitted is False else 2 if admitted is None else None
+    if expected is None or process.returncode != expected:
+        return 75, {"reason": f"inconsistent Claude budget meter verdict: exit {process.returncode}, admit {admitted!r}"}
     return process.returncode, data
 
 
@@ -253,10 +257,14 @@ def main(argv=None) -> int:
         rc, data = codex(args.sessions.expanduser(), args.max_pct, now)
     elif args.engine == "openrouter":
         rc, data = openrouter(args.min_usd)
-    elif (args.projects is None and args.max_pct is None and args.allowance is None
-          and not args.reset and args.action is None):
-        rc, data = claude_meter()
     else:
+        if (args.projects is None and args.max_pct is None and args.allowance is None
+                and not args.reset and args.action is None):
+            meter = claude_meter()
+            if meter is not None:
+                rc, data = meter
+                print(json.dumps(data))
+                return rc
         path = Path("~/.config/budget/claude.toml").expanduser()
         try:
             settings = tomllib.loads(path.read_text())

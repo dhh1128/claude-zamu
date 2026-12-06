@@ -41,19 +41,37 @@ def admit_line(plan: Plan, doc: dict[str, Any], now: dt.datetime) -> str:
 
 
 def budget_unknown_line(name: str, reading: dict) -> str:
-    data = reading.get('data') or {}
-    return f"{name} budget unknown: {_short(data.get('reason') or reading.get('why', 'could not look'), 80)}"
+    data = reading.get('data')
+    data = data if isinstance(data, dict) else {}
+    reason = data.get('reason')
+    why = reading.get('why')
+    detail = reason if reason is not None else why if why is not None else 'could not look'
+    return f"{name} budget unknown: {_short(detail, 80)}"
 
 
 def _budget_detail(reading: dict) -> str:
-    data = reading.get('data') or {}
-    detail = data.get('figure') or data.get('reason') or reading.get('why') or 'no reading yet'
-    accounts = data.get('accounts') or []
-    spares = [f"{a['account']} {a['spare_at_reset']:g}" for a in accounts
-              if isinstance(a, dict) and isinstance(a.get('account'), str)
-              and isinstance(a.get('spare_at_reset'), (int, float))
-              and not isinstance(a['spare_at_reset'], bool)]
-    return _short(detail, 70) + (f"; spare at reset: {', '.join(spares)}" if spares else '')
+    data = reading.get('data')
+    data = data if isinstance(data, dict) else {}
+    figure = data.get('figure')
+    if figure is not None:
+        return _short(figure, 70)
+    accounts = data.get('accounts')
+    if isinstance(accounts, list) and accounts:
+        parts = []
+        for account in accounts[:3]:
+            if not isinstance(account, dict) or not isinstance(account.get('account'), str):
+                continue
+            reason = account.get('reason')
+            part = f"{_short(account['account'], 24)}: {_short(reason, 42) if reason is not None else 'no reading yet'}"
+            spare = account.get('spare_at_reset')
+            if isinstance(spare, (int, float)) and not isinstance(spare, bool):
+                part += f" (spare at reset {spare:g})"
+            parts.append(part)
+        if parts:
+            return ' · '.join(parts) + (f" · +{len(accounts) - 3} accounts" if len(accounts) > 3 else '')
+    reason = data.get('reason')
+    why = reading.get('why')
+    return _short(reason if reason is not None else why if why is not None else 'no reading yet', 70)
 
 
 def summary(plan: Plan, doc: dict[str, Any], cfg: Config, now: dt.datetime) -> dict[str, Any]:

@@ -17,31 +17,91 @@ def captured(name):
 
 
 def test_default_claude_probe_uses_budget_meter_admission(capsys, monkeypatch):
+    admit = captured('admit-normal.json')
     check = captured('check-all.json')
-    admit = captured('admit-all.json')
-    assert check['accounts'] and admit['accounts']
-    assert {a['account'] for a in check['accounts']} == {a['account'] for a in admit['accounts']}
     calls = []
 
     def run(argv, **kwargs):
-        calls.append(argv)
-        return subprocess.CompletedProcess(argv, 0, json.dumps(admit), '')
+        calls.append((argv, kwargs))
+        if argv[1] == 'check':
+            return subprocess.CompletedProcess(argv, 0, json.dumps(check), '')
+        return subprocess.CompletedProcess(argv, admit['exit_code'], json.dumps(admit['data']), '')
 
     monkeypatch.setattr(probes.subprocess, 'run', run)
     assert probes.main(['claude']) == 0
-    assert calls == [['budget', 'admit', '--json', '--all']]
-    assert json.loads(capsys.readouterr().out) == admit
+    assert calls == [(['budget', 'admit', '--json', '--all'],
+                      {'capture_output': True, 'text': True, 'timeout': 30})]
+    assert json.loads(capsys.readouterr().out) == admit['data']
 
 
 def test_default_claude_probe_preserves_unknown_meter_verdict(capsys, monkeypatch):
+    admit = captured('admit-unknown.json')
     check = captured('check-tessera.json')
-    assert check['seven_day']['last_reading_age_s'] >= 0
-    admit = captured('admit-all.json')
-    admit.update(admit=None, reason='claude-tessera: no current weekly reading (budget-statusline has not logged one)')
+    assert check['level'] == 'normal' and check['seven_day']['last_reading_age_s'] >= 0
+    def run(argv, **kwargs):
+        if argv[1] == 'check':
+            return subprocess.CompletedProcess(argv, 0, json.dumps(check), '')
+        return subprocess.CompletedProcess(argv, admit['exit_code'], json.dumps(admit['data']), '')
+    monkeypatch.setattr(probes.subprocess, 'run', run)
+    assert probes.main(['claude']) == admit['exit_code']
+    assert json.loads(capsys.readouterr().out)['reason'] == admit['data']['reason']
+
+
+@pytest.mark.parametrize('name', ['admit-normal.json', 'admit-hold.json', 'admit-unknown.json'])
+def test_devenv_admit_exit_codes_are_preserved(name, monkeypatch):
+    capture = captured(name)
     monkeypatch.setattr(probes.subprocess, 'run', lambda argv, **kwargs:
-                        subprocess.CompletedProcess(argv, 2, json.dumps(admit), ''))
-    assert probes.main(['claude']) == 2
-    assert json.loads(capsys.readouterr().out)['reason'] == admit['reason']
+                        subprocess.CompletedProcess(argv, capture['exit_code'],
+                                                    json.dumps(capture['data']), ''))
+    assert probes.claude_meter() == (capture['exit_code'], capture['data'])
+
+
+@pytest.mark.parametrize('rc, admitted', [(0, None), (0, False), (75, True), (2, True), (7, False)])
+def test_devenv_admit_inconsistent_exit_and_payload_holds(rc, admitted, monkeypatch):
+    monkeypatch.setattr(probes.subprocess, 'run', lambda argv, **kwargs:
+                        subprocess.CompletedProcess(argv, rc, json.dumps({'admit': admitted}), ''))
+    code, data = probes.claude_meter()
+    assert code == 75 and 'inconsistent' in data['reason']
+
+
+def test_devenv_meter_stderr_explains_invalid_json(monkeypatch):
+    monkeypatch.setattr(probes.subprocess, 'run', lambda argv, **kwargs:
+                        subprocess.CompletedProcess(argv, 2, '', 'unrecognized arguments: --all'))
+    code, data = probes.claude_meter()
+    assert code == 2 and '--all' in data['reason']
+
+
+def test_divergent_accounts_use_conservative_top_level_verdict(monkeypatch):
+    normal = captured('admit-normal.json')['data']['accounts'][1]
+    held = captured('admit-hold.json')['data']['accounts'][0]
+    aggregate = {'admit': False, 'reason': 'claude-tessera: weekly hold',
+                 'accounts': [held, normal]}
+    monkeypatch.setattr(probes.subprocess, 'run', lambda argv, **kwargs:
+                        subprocess.CompletedProcess(argv, 75, json.dumps(aggregate), ''))
+    assert probes.claude_meter() == (75, aggregate)
+
+
+@pytest.mark.parametrize('payload', ['', '[]', 'null'])
+def test_devenv_meter_requires_json_object(payload, monkeypatch):
+    monkeypatch.setattr(probes.subprocess, 'run', lambda argv, **kwargs:
+                        subprocess.CompletedProcess(argv, 2, payload, ''))
+    code, data = probes.claude_meter()
+    assert code == 2 and 'unreadable' in data['reason']
+
+
+def test_missing_devenv_budget_falls_back_to_calibrated_transcripts(tmp_path, monkeypatch, capsys):
+    monkeypatch.setenv('HOME', str(tmp_path))
+    config = tmp_path / '.config/budget/claude.toml'
+    config.parent.mkdir(parents=True)
+    projects = tmp_path / 'projects'
+    projects.mkdir()
+    (projects / 'one.jsonl').write_text(json.dumps({'timestamp': dt.datetime.now(dt.timezone.utc).isoformat(),
+        'message': {'id': 'm1', 'model': 'claude-haiku', 'usage': {'input_tokens': 10}}}) + '\n')
+    config.write_text(f'allowance = 100\nprojects = "{projects}"\n')
+    monkeypatch.setattr(probes.subprocess, 'run', lambda argv, **kwargs: (_ for _ in ()).throw(
+        FileNotFoundError('budget')))
+    assert probes.main(['claude']) == 0
+    assert json.loads(capsys.readouterr().out)['estimate'] is True
 
 
 def rollout(root, limits):

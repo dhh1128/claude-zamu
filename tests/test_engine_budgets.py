@@ -6,7 +6,7 @@ from pathlib import Path
 
 import pytest
 
-from zamu import budgets, engine, render, store
+from zamu import budgets, cli, engine, render, store
 from zamu import config
 from zamu.config import Config, ModelSpec
 from zamu.plan import parse
@@ -302,19 +302,51 @@ def test_shared_account_command_is_probed_once_and_cached(tmp_path):
     assert calls == [['probe']]
 
 
-def test_unknown_admit_reading_is_reprobed_when_budget_check_has_fresh_meter(tmp_path):
-    check = json.loads((CAPTURES / 'check-tessera.json').read_text())
+def test_unknown_claude_meter_is_reprobed_after_one_minute(tmp_path):
     admit = json.loads((CAPTURES / 'admit-all.json').read_text())
-    assert check['level'] == 'normal' and check['seven_day']['last_reading_age_s'] >= 0
     unknown = {'admit': None, 'reason': 'claude-tessera: no current weekly reading (budget-statusline has not logged one)'}
     answers = [(2, json.dumps(unknown), ''), (0, json.dumps(admit), '')]
     cfg = Config(budgets={'claude': ('budget', 'admit', '--json', '--all')})
     first = budgets.refresh(cfg, NOW, lambda argv: answers.pop(0))
     assert first['claude']['verdict'] == 'unknown'
-    second = budgets.refresh(cfg, NOW + dt.timedelta(seconds=1), lambda argv: answers.pop(0))
+    second = budgets.refresh(cfg, NOW + dt.timedelta(seconds=59), lambda argv: answers.pop(0))
+    assert second['claude']['verdict'] == 'unknown' and len(answers) == 1
+    forced = budgets.refresh(cfg, NOW + dt.timedelta(seconds=59), lambda argv: answers.pop(0), force=True)
+    assert forced['claude']['verdict'] == 'unknown' and len(answers) == 1
+    second = budgets.refresh(cfg, NOW + dt.timedelta(seconds=60), lambda argv: answers.pop(0))
     assert second['claude']['verdict'] == 'admit'
     assert second['claude']['data'] == admit
     assert answers == []
+
+
+def test_other_unknown_probes_keep_the_normal_refresh_interval(tmp_path):
+    calls = []
+    cfg = Config(budgets={'openrouter': ('budget', 'openrouter')})
+    def run(argv):
+        calls.append(argv)
+        return 2, '{"reason":"offline"}', ''
+    budgets.refresh(cfg, NOW, run)
+    budgets.refresh(cfg, NOW + dt.timedelta(minutes=1), run)
+    assert calls == [['budget', 'openrouter']]
+
+
+def test_divergent_accounts_hold_claude_from_top_level_admission():
+    normal = json.loads((CAPTURES / 'admit-normal.json').read_text())['data']['accounts'][1]
+    held = json.loads((CAPTURES / 'admit-hold.json').read_text())['data']['accounts'][0]
+    data = {'admit': False, 'reason': 'claude-tessera is held', 'accounts': [held, normal]}
+    reading = budgets.probe(('budget', 'admit', '--json', '--all'),
+                            lambda argv: (75, json.dumps(data), ''))
+    cfg = Config(budgets={'claude': ('budget', 'admit', '--json', '--all')})
+    assert reading['verdict'] == 'not-now'
+    assert budgets.choice(('claude',), cfg, {}, {'claude': reading})[0] is None
+
+
+@pytest.mark.parametrize('rc, admitted', [(0, None), (0, False), (75, True), (2, True)])
+def test_configured_claude_meter_mismatch_cannot_launch(rc, admitted):
+    reading = budgets.probe(budgets.CLAUDE_METER,
+                            lambda argv: (rc, json.dumps({'admit': admitted}), ''))
+    assert reading['verdict'] == 'not-now'
+    assert 'inconsistent' in reading['data']['reason']
 
 
 def test_board_shows_admit_reason_and_account_spare_when_figure_absent(tmp_path, monkeypatch):
@@ -324,8 +356,46 @@ def test_board_shows_admit_reason_and_account_spare_when_figure_absent(tmp_path,
     monkeypatch.setattr(budgets, 'read', lambda: {'claude': {'verdict': 'admit', 'data': admit}})
     board = render.board(plan, store.read(tmp_path), cfg, NOW)
     assert 'claude-tessera: weekly' in board
-    assert 'spare at reset' in board
+    assert 'claude: weekly' in board
+    assert 'spare at reset 61.1' in board and 'spare at reset 68.9' in board
     assert 'no reading yet' not in board
+
+
+def test_board_bounds_each_account_and_shows_second_spare(tmp_path, monkeypatch):
+    admit = json.loads((CAPTURES / 'admit-all.json').read_text())
+    admit['accounts'] = admit['accounts'] * 4
+    cfg = Config(budgets={'claude': ('budget', 'admit', '--json', '--all')})
+    plan = parse('[items.a]\ntitle="A"\nkind="build"\nrepo="/r"\noracle="manual"\n', tmp_path / 'plan.toml')
+    monkeypatch.setattr(budgets, 'read', lambda: {'claude': {'verdict': 'admit', 'data': admit}})
+    line = next(x for x in render.board(plan, store.read(tmp_path), cfg, NOW).splitlines()
+                if x.startswith('budgets:'))
+    assert len(line) < 300 and '+5 accounts' in line
+
+
+def test_budget_figure_zero_takes_precedence_over_reason():
+    assert render._budget_detail({'data': {'figure': 0, 'reason': 'ignored'}}) == '0'
+
+
+def test_unknown_budget_line_uses_reason_and_handles_bad_data():
+    reading = {'verdict': 'unknown', 'data': {'reason': 'no current weekly reading'},
+               'why': '{"reason":"no current weekly reading"}'}
+    assert render.budget_unknown_line('claude', reading) == 'claude budget unknown: no current weekly reading'
+    assert render.budget_unknown_line('claude', {'data': [], 'why': 'probe failed'}) == 'claude budget unknown: probe failed'
+
+
+def test_pulse_prints_budget_reason_and_spare(tmp_path, monkeypatch, capsys):
+    admit = json.loads((CAPTURES / 'admit-all.json').read_text())
+    cfg = Config(budgets={'claude': ('budget', 'admit', '--json', '--all')})
+    plan = parse('[items.a]\ntitle="A"\nkind="build"\nrepo="/r"\noracle="manual"\n', tmp_path / 'plan.toml')
+    monkeypatch.setattr(cli, '_load', lambda args: (plan, tmp_path))
+    monkeypatch.setattr(cli.config, 'load', lambda: cfg)
+    monkeypatch.setattr(cli, 'world', lambda: engine.World(now=lambda: NOW))
+    monkeypatch.setattr(cli.engine, 'pulse', lambda *args: {'changes': [], 'rounds': []})
+    monkeypatch.setattr(cli.engine, 'dep_pass', lambda *args: ([], []))
+    monkeypatch.setattr(budgets, 'read', lambda: {'claude': {'verdict': 'admit', 'data': admit}})
+    cli.cmd_pulse(None)
+    text = capsys.readouterr().out
+    assert 'claude-tessera: weekly' in text and 'spare at reset 68.9' in text
 
 
 def test_budget_config_reads_probe_command(tmp_path):

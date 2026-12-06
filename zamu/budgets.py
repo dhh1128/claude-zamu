@@ -11,6 +11,7 @@ from typing import Callable
 from . import config, store
 
 FILE = "budgets.json"
+CLAUDE_METER = ("budget", "admit", "--json", "--all")
 
 
 def run(argv: list[str]) -> tuple[int, str, str]:
@@ -35,6 +36,12 @@ def probe(command: tuple[str, ...], runner: Callable[[list[str]], tuple[int, str
             raise ValueError("stdout is not a JSON object")
     except (ValueError, TypeError) as e:
         return {"verdict": "unknown", "why": f"invalid probe JSON: {e}", "data": {}}
+    if command == CLAUDE_METER:
+        admitted = data.get('admit')
+        expected = 0 if admitted is True else 75 if admitted is False else 2 if admitted is None else None
+        if expected is None or rc != expected:
+            return {"verdict": "not-now", "data": {
+                "reason": f"inconsistent Claude budget meter verdict: exit {rc}, admit {admitted!r}"}}
     if rc == 0:
         return {"verdict": "admit", "data": data}
     if rc == 75:
@@ -76,18 +83,24 @@ def refresh(cfg, now: dt.datetime, runner, *, force: bool = False,
     changed = False
     for command, group in groups.items():
         fresh = True
+        retry_later = command == CLAUDE_METER
         for name in group:
             old = doc.get(name, {})
             try:
                 at = dt.datetime.fromisoformat(old.get("at", ""))
                 reset = old.get('data', {}).get('resets_at')
                 reset_at = dt.datetime.fromisoformat(reset.replace('Z', '+00:00')) if reset else None
-                fresh = fresh and old.get('verdict') in ('admit', 'not-now')
                 fresh = fresh and now - at < dt.timedelta(minutes=cfg.budget_refresh_minutes)
                 fresh = fresh and (reset_at is None or now < reset_at)
+                if old.get('verdict') == 'unknown' and command == CLAUDE_METER:
+                    fresh = fresh and now - at < dt.timedelta(minutes=1)
+                    retry_later = retry_later and now - at < dt.timedelta(minutes=1)
+                else:
+                    retry_later = False
             except (ValueError, TypeError, AttributeError):
                 fresh = False
-        if not force and fresh:
+                retry_later = False
+        if retry_later or (not force and fresh):
             continue
         reading = {**probe(command, runner), "at": now.isoformat()}
         for name in cfg.budgets:

@@ -1,0 +1,60 @@
+{
+  "command": [
+    "budget",
+    "admit",
+    "--json",
+    "--all"
+  ],
+  "source": "devenv/budget live capture 2026-12-06",
+  "exit_code": 0,
+  "data": {
+    "admit": true,
+    "until": null,
+    "resets_at": "2026-12-09T16:00:00+00:00",
+    "reason": "claude-tessera: weekly 0% + need 39 (profile of 3.8 weeks) + margin 5 + 1 x 3.0 = 47 <= 100; claude: weekly 11% + need 20 (profile of 3.8 weeks) + margin 5 + 1 x 3.0 = 39 <= 100",
+    "used_pct": 11.0,
+    "workers": 1,
+    "spare_at_reset": 61.1,
+    "more_workers": 18,
+    "accounts": [
+      {
+        "account": "claude-tessera",
+        "admit": true,
+        "reason": "weekly 0% + need 39 (profile of 3.8 weeks) + margin 5 + 1 x 3.0 = 47 <= 100",
+        "until": null,
+        "used_pct": 0.0,
+        "resets_at": "2026-12-13T06:00:00+00:00",
+        "workers": 1,
+        "margin": 5,
+        "need_pts": 38.9,
+        "worker_pts": 3,
+        "hours_to_reset": 166.6,
+        "spare_at_reset": 61.1,
+        "more_workers": 18,
+        "profile_weeks": 3.8,
+        "projected_at_reset": 66.4,
+        "projected_linear": 0.0,
+        "five_hour_pct": 2.0
+      },
+      {
+        "account": "claude",
+        "admit": true,
+        "reason": "weekly 11% + need 20 (profile of 3.8 weeks) + margin 5 + 1 x 3.0 = 39 <= 100",
+        "until": null,
+        "used_pct": 11.0,
+        "resets_at": "2026-12-09T16:00:00+00:00",
+        "workers": 1,
+        "margin": 5,
+        "need_pts": 20.1,
+        "worker_pts": 3,
+        "hours_to_reset": 80.6,
+        "spare_at_reset": 68.9,
+        "more_workers": 21,
+        "profile_weeks": 3.8,
+        "projected_at_reset": 35.2,
+        "projected_linear": 11.0,
+        "five_hour_pct": null
+      }
+    ]
+  }
+}

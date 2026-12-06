@@ -5,12 +5,22 @@ import json
 from pathlib import Path
 from types import SimpleNamespace
 
-from zamu import config, portfolio, procs
+from zamu import budgets, config, portfolio, procs
 from zamu.config import Config
 from zamu.engine import World
 from zamu.procs import Proc
 
 NOW = dt.datetime(2026, 10, 14, 12, tzinfo=dt.timezone.utc)
+
+
+def test_portfolio_carries_captured_admit_budget_verdict(tmp_path, monkeypatch):
+    captured = json.loads((Path(__file__).parent / 'data_budget/admit-normal.json').read_text())
+    monkeypatch.setattr(budgets, 'read', lambda: {'claude': {'verdict': 'admit', 'data': captured['data']}})
+    fake = World(now=lambda: NOW, scan=lambda: [], run=lambda argv: (0, 'active', ''))
+    data = portfolio.snapshot(Config(budgets={'claude': ('budget', 'admit', '--json', '--all')}), fake,
+                              claude_projects=tmp_path / 'missing', codex_sessions=tmp_path / 'missing')
+    assert data['box']['budgets']['claude']['data']['accounts'] == captured['data']['accounts']
+    assert 'claude:admit' in portfolio.board(data)
 
 
 def plan(root, name, items, *, pins="", state=None, autolaunch=True):
