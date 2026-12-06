@@ -14,6 +14,7 @@ import datetime as dt
 import hashlib
 import os
 import re
+import shlex
 import subprocess
 from dataclasses import dataclass, field, replace
 from pathlib import Path
@@ -2081,10 +2082,42 @@ def assign(plan: Plan, plan_dir: Path, world: World, iid: str, wid: str, note: s
                 and rec.get("worker") != "dead"):
             raise EngineError(f"{iid} already has a worker ({rec['session']}); "
                               f"`zamu mark {iid} reset` first if that one is gone.")
+        worktree = w.get("worktree") or f"{it.repo.rstrip('/')}/.worktrees/{it.topic}"
+        setup = ""
+        previous = [old for old in w.get("items", []) if old != iid]
+        if previous:
+            try:
+                base = it.base or launch_mod.default_branch(it.repo, world.run)
+            except launch_mod.LaunchError:
+                # A subagent can be registered before the repo exists on this box. Keep the
+                # assignment, but do not turn an unreadable origin into a guessed branch.
+                base = "<default>"
+            same_repo = all(plan.items.get(old) and plan.items[old].repo == it.repo and
+                            doc.get("items", {}).get(old, {}).get("worktree") == worktree
+                            for old in previous)
+            clean = False
+            if same_repo and all(sts.get(old) == "done" for old in previous) and Path(worktree).is_dir():
+                rc, out, _ = world.run(["git", "-C", worktree, "status", "--porcelain",
+                                        "--untracked-files=all"])
+                clean = rc == 0 and not out.strip()
+            fetch = (f"run `{shlex.join(['git', '-C', it.repo, 'fetch', 'origin', base])}`"
+                     if base != "<default>" else
+                     f"determine and fetch origin's default branch in {it.repo}, then replace "
+                     "`<default>` in the next command with that branch")
+            if clean:
+                switch = shlex.join(["git", "-C", worktree, "switch", "--no-track", "-c",
+                                      it.topic, f"origin/{base}"])
+                setup = f"After reading the briefs, {fetch} and then run `{switch}`."
+            else:
+                worktree = f"{it.repo.rstrip('/')}/.worktrees/{it.topic}"
+                add = shlex.join(["git", "-C", it.repo, "worktree", "add", "--no-track",
+                                   "-b", it.topic, worktree, f"origin/{base}"])
+                setup = (f"After reading the briefs, {fetch} and then run `{add}`. "
+                         f"Move this session into {worktree} before editing the new item.")
         rec.update({"state": rec.get("state") if sts[iid] in graph.ACTIVE else "running",
                     "wid": wid, "engine": w.get("engine", "claude"),
                     "session": w.get("session", ""), "pane": w.get("pane", ""),
-                    "worktree": w.get("worktree") or f"{it.repo.rstrip('/')}/.worktrees/{it.topic}",
+                    "worktree": worktree, "assignment_setup": setup,
                     "launched": _iso(now), "last_report": _iso(now), "worker": "starting",
                     "last_line": note or f"assigned to {wid}"})
         if w.get("ours"):
@@ -2097,7 +2130,9 @@ def assign(plan: Plan, plan_dir: Path, world: World, iid: str, wid: str, note: s
             _event(plan_dir, now, iid, "adopt", wid=wid, session=w.get("session", ""),
                    pane=w.get("pane", ""))
     msg = f"{iid} assigned to {wid} ({w.get('engine', '?')})"
-    if not Path(rec["worktree"]).is_dir():
+    if setup:
+        msg += "\nworktree setup is in the brief below."
+    elif not Path(rec["worktree"]).is_dir():
         msg += (f"\nwarning: {rec['worktree']} does not exist yet. A relaunch would create it "
                 "from origin; register the worker again with --worktree once it has moved.")
     return msg

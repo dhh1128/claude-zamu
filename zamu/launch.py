@@ -58,7 +58,7 @@ class Launch:
 
 
 def worker_prompt(plan: Plan, it: Item, worktree: str, resume: bool, changed: str = "",
-                  parked: bool = True) -> str:
+                  parked: bool = True, assignment_setup: str = "") -> str:
     briefs = " then ".join(p for p in (plan.common_brief, it.brief) if p) or "(no brief given)"
     oracle = " AND ".join(it.oracle) if it.oracle else "none"
     rep = f"zamu report --plan {shlex.quote(plan.name)} {it.id}"
@@ -71,9 +71,11 @@ def worker_prompt(plan: Plan, it: Item, worktree: str, resume: bool, changed: st
                      f" Since your previous session ended, {changed}.")
     else:
         head = f"You are the worker session for zamu plan '{plan.name}', item '{it.id}': {it.title}."
+    location = (f"{assignment_setup} Work in the worktree {worktree} on branch {it.topic}."
+                if assignment_setup else f"You are in the worktree {worktree} on branch {it.topic}.")
     return (
-        f"{head} Read {briefs} before doing anything else. You are in the worktree {worktree} "
-        f"on branch {it.topic}. Report to the project manager with `{rep} running \"<one "
+        f"{head} Read {briefs} before doing anything else. {location} "
+        f"Report to the project manager with `{rep} running \"<one "
         f"line>\"` at each milestone, `{rep} review \"<PR url>\"` once your PR is open, `{rep} "
         f"done \"<one line>\"` when you believe the work is finished, `{rep} waiting \"<what the "
         f"user must decide, with any ask ids>\"` when you pause for the user's approval, and `{rep} stuck \"<what "

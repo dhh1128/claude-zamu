@@ -454,7 +454,8 @@ def cmd_assign(args) -> int:
     from .launch import worker_prompt
     print("# Deliver this brief with `zamu tell " + args.item +
           " <text>` for a Claude or Codex worker, or SendMessage for a subagent:")
-    print(worker_prompt(plan, it, rec.get("worktree", ""), False))
+    print(worker_prompt(plan, it, rec.get("worktree", ""), False,
+                        assignment_setup=rec.get("assignment_setup", "")))
     return 0
 
 
