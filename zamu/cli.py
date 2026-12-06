@@ -163,6 +163,15 @@ def _pane_pid(pane: str) -> int | None:
         return None
 
 
+def _pane_cwd(pane: str) -> str | None:
+    try:
+        r = subprocess.run(["tmux", "display-message", "-p", "-t", pane,
+                            "#{pane_current_path}"], capture_output=True, text=True, timeout=5)
+        return r.stdout.strip() if r.returncode == 0 and r.stdout.strip() else None
+    except (OSError, UnicodeError, subprocess.TimeoutExpired):
+        return None
+
+
 def _codex_session(tree: str, since: str) -> str | None:
     """Find one Codex rollout started in this worktree after zamu launched it."""
     import datetime as dt
@@ -197,6 +206,7 @@ def world() -> engine.World:
                         scan=procs.scan, pane_activity=_pane_activity, pane_capture=_pane_capture,
                         pane_pids=_pane_pids,
                         pane_pid=_pane_pid,
+                        pane_cwd=_pane_cwd,
                         codex_session=_codex_session,
                         budget_run=budgets.run)
 

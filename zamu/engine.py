@@ -61,6 +61,8 @@ class World:
     #: a pane is somebody's live session and is never reaped.
     pane_pids: Callable[[], "list[int] | None"] = lambda: None
     pane_pid: Callable[[str], "int | None"] = lambda pane: None
+    #: The pane's current directory, or None when tmux could not be asked.
+    pane_cwd: Callable[[str], "str | None"] = lambda pane: None
     merge_locked: Callable[[str], "bool | None"] | None = None
     codex_session: Callable[[str, str], "str | None"] = lambda tree, since: None
     budget_run: Callable[[list[str]], tuple[int, str, str]] | None = None
@@ -447,6 +449,28 @@ def _parse_report_line(raw: str) -> tuple[dt.datetime, str, str] | None:
     return when, parts[1], parts[2]
 
 
+def _pending_worktree_proofs(doc: dict[str, Any], world: World) -> dict[str, tuple[str, str, str]]:
+    """Read pane locations outside the state lock; a planned tree is not yet worker location."""
+    proofs = {}
+    for wid, w in doc.get("workers", {}).items():
+        pending, pane = w.get("pending_worktree", ""), w.get("pane", "")
+        if not pending or not pane or not Path(pending).is_dir():
+            continue
+        cwd = world.pane_cwd(pane)
+        if cwd and Path(cwd).resolve() == Path(pending).resolve():
+            proofs[wid] = w.get("worktree", ""), pending, pane
+    return proofs
+
+
+def _promote_pending_worktrees(doc: dict[str, Any], proofs: dict[str, tuple[str, str, str]]) -> None:
+    for wid, (actual, pending, pane) in proofs.items():
+        w = doc.get("workers", {}).get(wid)
+        if (w and w.get("worktree", "") == actual and w.get("pending_worktree") == pending
+                and w.get("pane") == pane and Path(pending).is_dir()):
+            w["worktree"] = pending
+            w.pop("pending_worktree", None)
+
+
 def pulse(plan: Plan, plan_dir: Path, cfg: Config, world: World,
           oracles_due: bool = True, notify_parks: bool = True,
           notify_reports: bool = True) -> dict[str, Any]:
@@ -458,6 +482,7 @@ def pulse(plan: Plan, plan_dir: Path, cfg: Config, world: World,
     """
     now = world.now()
     snap = store.read(plan_dir)
+    worktree_proofs = _pending_worktree_proofs(snap, world)
     sts = graph.states(plan, snap)
     admit_reading = (plan_admit(plan, plan_dir, world)
                      if plan.autolaunch and plan.admit and graph.launchable(plan, sts)
@@ -535,6 +560,7 @@ def pulse(plan: Plan, plan_dir: Path, cfg: Config, world: World,
     changes: list[str] = []
     messages: list[tuple[str, str]] = []
     with store.transaction(plan_dir) as doc:
+        _promote_pending_worktrees(doc, worktree_proofs)
         for iid, (worktree, path, start, old_id, old_digest, read, pending) in file_reports.items():
             rec = _rec(doc, iid)
             if (graph.states(plan, doc)[iid] not in graph.ACTIVE or
@@ -2049,6 +2075,31 @@ def worker_retire(plan: Plan, plan_dir: Path, world: World, wid: str) -> str:
     return f"worker {wid} retired; {', '.join(actions) if actions else 'registry closed'}; branch kept"
 
 
+def _linked_worktree_branch(repo: str, tree: str, world: World) -> str | None:
+    """Branch at a linked tree of repo, or None if absent or the listing could not be read."""
+    try:
+        rc, out, _ = world.run(["git", "-C", repo, "worktree", "list", "--porcelain"])
+    except (OSError, subprocess.SubprocessError, ValueError):
+        return None
+    if rc != 0:
+        return None
+    target = Path(tree).resolve()
+    for block in out.split("\n\n"):
+        lines = block.splitlines()
+        if lines and lines[0].startswith("worktree ") and Path(lines[0][9:]).resolve() == target:
+            return next((line[7:] for line in lines[1:] if line.startswith("branch ")), "detached")
+    return None
+
+
+def _local_branch_exists(repo: str, topic: str, world: World) -> bool | None:
+    try:
+        rc, _, _ = world.run(["git", "-C", repo, "rev-parse", "--verify", "--quiet",
+                              f"refs/heads/{topic}"])
+        return rc == 0
+    except (OSError, subprocess.SubprocessError, ValueError):
+        return None
+
+
 def assign(plan: Plan, plan_dir: Path, world: World, iid: str, wid: str, note: str = "",
            *, adopted: bool = False) -> str:
     """Give an item to a registered worker. zamu records it; the PM delivers the brief,
@@ -2088,20 +2139,34 @@ def assign(plan: Plan, plan_dir: Path, world: World, iid: str, wid: str, note: s
         if previous:
             try:
                 base = it.base or launch_mod.default_branch(it.repo, world.run)
-            except (launch_mod.LaunchError, OSError, subprocess.SubprocessError):
+            except (launch_mod.LaunchError, OSError, subprocess.SubprocessError, ValueError):
                 # A subagent can be registered before the repo exists on this box. Keep the
                 # assignment, but do not turn an unreadable origin into a guessed branch.
                 base = None
             last = previous[-1]
             same_repo = (plan.items.get(last) is not None and plan.items[last].repo == it.repo
                          and doc.get("items", {}).get(last, {}).get("worktree") == worktree)
+            managed = False
+            try:
+                root = Path(it.repo).resolve() / ".worktrees"
+                managed = Path(worktree).resolve().is_relative_to(root) and \
+                    _linked_worktree_branch(it.repo, worktree, world) is not None
+            except (OSError, ValueError):
+                pass
+            shared = any(other != wid and other_rec.get("worker") not in ("dead", "retired") and
+                         other_rec.get("worktree") == worktree
+                         for other, other_rec in doc.get("workers", {}).items()) or \
+                any(other != iid and sts.get(other) in graph.ACTIVE + graph.PARKED and
+                    other_rec.get("worktree") == worktree
+                    for other, other_rec in doc.get("items", {}).items())
             clean = False
-            if same_repo and all(sts.get(old) == "done" for old in previous) and Path(worktree).is_dir():
+            if (same_repo and managed and not shared and
+                    all(sts.get(old) == "done" for old in previous) and Path(worktree).is_dir()):
                 try:
                     rc, out, _ = world.run(["git", "-C", worktree, "status", "--porcelain",
                                             "--untracked-files=all"])
                     clean = rc == 0 and not out.strip()
-                except (OSError, subprocess.SubprocessError):
+                except (OSError, subprocess.SubprocessError, ValueError):
                     clean = False
             fetch = (f"run `{shlex.join(['git', '-C', it.repo, 'fetch', 'origin', base])}`"
                      if base else
@@ -2109,22 +2174,38 @@ def assign(plan: Plan, plan_dir: Path, world: World, iid: str, wid: str, note: s
                      "`origin/DEFAULT_BRANCH` with the fetched origin branch in the next command")
             origin_ref = f"origin/{base or 'DEFAULT_BRANCH'}"
             if clean:
-                switch = shlex.join(["git", "-C", worktree, "switch", "--no-track", "-c",
-                                      it.topic, origin_ref])
+                existing = _local_branch_exists(it.repo, it.topic, world)
+                switch = shlex.join(["git", "-C", worktree, "switch", it.topic] if existing else
+                                    ["git", "-C", worktree, "switch", "--no-track", "-c",
+                                     it.topic, origin_ref])
                 setup = f"After reading the briefs, {fetch} and then run `{switch}`."
             else:
                 worktree = f"{it.repo.rstrip('/')}/.worktrees/{it.topic}"
-                add = shlex.join(["git", "-C", it.repo, "worktree", "add", "--no-track",
-                                   "-b", it.topic, worktree, origin_ref])
-                setup = (f"After reading the briefs, {fetch} and then run `{add}`. "
-                         f"Move this session into {worktree} before editing the new item.")
+                if Path(worktree).exists():
+                    branch = _linked_worktree_branch(it.repo, worktree, world)
+                    if branch != f"refs/heads/{it.topic}":
+                        raise EngineError(f"{worktree} already exists but is not the linked "
+                                          f"worktree for branch {it.topic}; inspect it before assigning.")
+                    setup = (f"After reading the briefs, use the existing linked worktree "
+                             f"{worktree} on branch {it.topic}. Move this session into it before editing.")
+                else:
+                    existing = _local_branch_exists(it.repo, it.topic, world)
+                    add = shlex.join(["git", "-C", it.repo, "worktree", "add", worktree, it.topic]
+                                       if existing else
+                                       ["git", "-C", it.repo, "worktree", "add", "--no-track",
+                                        "-b", it.topic, worktree, origin_ref])
+                    setup = (f"After reading the briefs, {fetch} and then run `{add}`. "
+                             f"Move this session into {worktree} before editing the new item.")
         rec.update({"state": rec.get("state") if sts[iid] in graph.ACTIVE else "running",
                     "wid": wid, "engine": w.get("engine", "claude"),
                     "session": w.get("session", ""), "pane": w.get("pane", ""),
                     "worktree": worktree, "assignment_setup": setup,
                     "launched": _iso(now), "last_report": _iso(now), "worker": "starting",
                     "last_line": note or f"assigned to {wid}"})
-        w["worktree"] = worktree
+        if worktree != w.get("worktree", ""):
+            w["pending_worktree"] = worktree
+        else:
+            w.pop("pending_worktree", None)
         if w.get("ours"):
             rec["ours"] = True
         rec.pop("reopened", None)
@@ -2324,6 +2405,7 @@ def report(plan: Plan, plan_dir: Path, world: World, iid: str, state: str, line:
         claim_keys = list(procs_mod.claim_roots(ps, {key: True for key in claim_keys}))
     it = plan.items[iid]
     now = world.now()
+    worktree_proofs = _pending_worktree_proofs(store.read(plan_dir), world)
     target = _wait_target(on, world.cwd(), it.repo, world) if on else None
     verdict = None
     if state == "done" and it.oracle and not oracles.is_manual(it.oracle):
@@ -2341,6 +2423,7 @@ def report(plan: Plan, plan_dir: Path, world: World, iid: str, state: str, line:
                 if key not in owned:
                     owned.append(key)
             _sync_claimed_pids(doc, ps)
+        _promote_pending_worktrees(doc, worktree_proofs)
         outcome = _apply_report(plan, plan_dir, doc, iid, state, line, now, verdict, evidence,
                                 world.pane(), target)
         pm = dict(doc.get("pm", {}))
