@@ -177,6 +177,38 @@ def test_background_shell_footer_blocks_quiet_round_and_parking(tmp_path):
     assert not any(argv[:2] == ["tmux", "kill-window"] for argv in calls)
 
 
+def test_fresh_capture_blocks_quiet_round_without_a_pane_prepass(tmp_path):
+    capture = (Path(__file__).parent / "fixtures" / "claude_background_shell_pane.txt").read_text()
+    plan, _ = setup(tmp_path, rec=quiet_rec(2))
+    assert engine.wait_rounds(plan, tmp_path, world(at(31), capture=capture)) == []
+    assert not [e for e in store.events(tmp_path) if e["what"] == "wait_round"]
+
+
+@pytest.mark.parametrize("rec,force", [({"waiting": "shell still running"}, False),
+                                             ({"state": "review"}, True)])
+def test_background_shell_blocks_reported_and_forced_parking(tmp_path, rec, force):
+    capture = (Path(__file__).parent / "fixtures" / "claude_background_shell_pane.txt").read_text()
+    plan, _ = setup(tmp_path, rec=rec)
+    calls = []
+    if not force:
+        engine.park_due(plan, tmp_path, Config(park_after_minutes=30),
+                        park_world(T0, calls, capture=capture))
+    engine.park_due(plan, tmp_path, Config(park_after_minutes=30),
+                    park_world(T0 if force else at(31), calls, capture=capture),
+                    force_review={"a"} if force else None)
+    assert graph.states(plan, store.read(tmp_path))["a"] == rec.get("state", "running")
+    assert not any(argv[:2] == ["tmux", "kill-window"] for argv in calls)
+
+
+def test_last_shell_evidence_blocks_park_when_fresh_capture_fails(tmp_path):
+    plan, _ = setup(tmp_path, rec={**quiet_rec(2), "pane_shells_running": True})
+    calls = []
+    engine.park_due(plan, tmp_path, Config(park_after_minutes=30),
+                    park_world(at(31), calls, capture=None))
+    assert graph.states(plan, store.read(tmp_path))["a"] == "running"
+    assert not any(argv[:2] == ["tmux", "kill-window"] for argv in calls)
+
+
 def test_unreadable_pane_still_fires_and_says_so(tmp_path):
     plan, _ = setup(tmp_path, rec={"waiting": "which cap?"})
     (block,) = engine.wait_rounds(plan, tmp_path, world(at(31), capture=None))

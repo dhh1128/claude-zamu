@@ -315,11 +315,10 @@ def park_due(plan: Plan, plan_dir: Path, cfg: Config, world: World, *,
                           now.timestamp() - activity >= cfg.park_after_minutes * 60)
             if not (force or reported_long or quiet_long):
                 continue
-            if quiet_long and not blocked:
-                capture = world.pane_capture(pane)
-                if ((capture is not None and pane_mod.background_shells_running(capture)) or
-                        (capture is None and rec.get("pane_shells_running"))):
-                    continue
+            capture = world.pane_capture(pane)
+            if ((capture is not None and pane_mod.background_shells_running(capture)) or
+                    (capture is None and rec.get("pane_shells_running"))):
+                continue
             session = rec.get("session") if rec.get("engine", "claude") == "claude" else rec.get("codex_session")
             if rec.get("engine") == "codex" and not session:
                 session = world.codex_session(rec["worktree"], rec.get("launched", ""))
@@ -345,7 +344,6 @@ def park_due(plan: Plan, plan_dir: Path, cfg: Config, world: World, *,
                       blocked or f"pane quiet and process tree idle for {cfg.park_after_minutes:g}m")
             # The window is about to close, and with it the only record of what the worker
             # last showed; a wait round on a parked worker reads this instead.
-            capture = world.pane_capture(pane)
             tail = pane_mod.tail(capture) if capture is not None else None
             wait_since = (rec.get("last_report") if blocked else
                           _iso(max(t for t in (stable, last, dt.datetime.fromtimestamp(

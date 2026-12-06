@@ -118,4 +118,14 @@ def test_dim_styled_prompt_glyph_does_not_hide_typed_input():
 def test_real_claude_background_shell_footer_is_working():
     capture = (FIXTURES / "claude_background_shell_pane.txt").read_text()
     assert pane.background_shells_running(capture)
+    assert pane.last_visible_line(capture) == '(unsent input: "is it done yet?")'
+    assert pane.tail(capture) == capture.splitlines()
     assert not pane.background_shells_running("✻ Brewed for 3s · 1 shell still running\n❯\xa0\n")
+
+
+def test_codex_dim_prompt_continuation_is_not_unsent_input():
+    capture = ("• I finished the check.\n"
+               "› \n"
+               "  \x1b[2msuggested continuation\x1b[0m\n"
+               "GPT-6-Sol high · ~/code/repo · Read brief\n")
+    assert pane.last_visible_line(capture) == "I finished the check."
