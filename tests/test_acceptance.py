@@ -591,6 +591,11 @@ def test_keep_worktree_flag_is_rejected_for_other_worker_actions(w):
         assert "--keep-worktree" in result.stderr
 
 
+def test_worker_list_still_runs_with_action_specific_parser(w):
+    w.zamu("worker", "add", "spare", "--engine", "subagent")
+    assert "spare  subagent" in w.zamu("worker", "list").stdout
+
+
 def test_a_codex_item_launches_codex_with_the_prompt_and_no_session_flag(w):
     Path(os.environ["ZAMU_CONFIG"]).write_text('[engines]\ncodex = ["codex", "--yolo"]\n')
     p = w.plan_dir / "plan.toml"

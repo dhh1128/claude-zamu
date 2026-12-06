@@ -2046,7 +2046,7 @@ def _regenerable(path: str, tree: str = "") -> bool:
             directory = Path(tree).joinpath(*parts[:i])
             tag = directory / "CACHEDIR.TAG"
             try:
-                if not tag.is_symlink():
+                if not tag.is_symlink() and tag.is_file():
                     with tag.open("rb") as source:
                         if source.readline(256).rstrip(b"\r\n") == signature:
                             return True

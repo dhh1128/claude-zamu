@@ -425,6 +425,31 @@ def test_retire_refuses_ignored_directory_with_invalid_cachedir_tag(tmp_path):
     assert tree.exists()
 
 
+def test_retire_refuses_fifo_cachedir_tag_without_opening_it(tmp_path, monkeypatch):
+    plan, repo, tree = setup_worker(tmp_path)
+    (repo / ".gitignore").write_text("target/\n")
+    git("-C", str(repo), "add", ".gitignore")
+    git("-C", str(repo), "commit", "-q", "-m", "ignore")
+    git("-C", str(tree), "merge", "-q", "--ff-only", "main")
+    target = tree / "target"
+    target.mkdir()
+    tag = target / "CACHEDIR.TAG"
+    os.mkfifo(tag)
+    (target / "review.md").write_text("keep")
+    original_open = Path.open
+
+    def open_without_fifo(path, *args, **kwargs):
+        if path == tag:
+            pytest.fail("retire attempted to open a FIFO cache tag")
+        return original_open(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "open", open_without_fifo)
+    with pytest.raises(engine.EngineError, match="target/"):
+        engine.worker_retire(plan, tmp_path, engine.World(scan=lambda: [], now=lambda: NOW,
+                                                          pane_exists=lambda p: False), "cx")
+    assert tree.exists()
+
+
 def test_cachedir_tag_in_ancestor_allows_nested_ignored_files(tmp_path):
     plan, repo, tree = setup_worker(tmp_path)
     (repo / ".gitignore").write_text("target/\n")
