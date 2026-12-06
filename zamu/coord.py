@@ -56,6 +56,8 @@ def find_session_coord() -> str:
 class Coord:
     run: Exec = default_exec
     binary: str = field(default_factory=find_session_coord)
+    last_target_row: dict | None = field(default=None, init=False)
+    last_rows_by_repo: dict[str, list[dict]] = field(default_factory=dict, init=False)
 
     def available(self) -> bool:
         return shutil.which(self.binary) is not None or self.run is not default_exec
@@ -75,24 +77,31 @@ class Coord:
         """The swept board, or None when session-coord could not answer reliably."""
         r = self._call(["board", "--repo", repo, "--json"])
         if r is None or r[0] != 0:
+            self.last_rows_by_repo.pop(repo, None)
             return None
         try:
             rows = json.loads(r[1] or "[]")
         except json.JSONDecodeError:
+            self.last_rows_by_repo.pop(repo, None)
             return None
         if (not isinstance(rows, list) or
                 any(not isinstance(x, dict) or not isinstance(x.get("session_id"), str)
                     or not x["session_id"] for x in rows)):
+            self.last_rows_by_repo.pop(repo, None)
             return None
+        self.last_rows_by_repo[repo] = rows
         return rows
 
     def live_target(self, repo: str, target: str) -> bool | None:
         """Whether the PM's recorded title, pane or session id is on the board."""
         rows = self.board(repo)
         if rows is None:
+            self.last_target_row = None
             return None
-        return any(target in (str(row.get(k, "")) for k in ("title", "pane", "session_id"))
-                   for row in rows)
+        self.last_target_row = next(
+            (row for row in rows if target in
+             (str(row.get(k, "")) for k in ("title", "pane", "session_id"))), None)
+        return self.last_target_row is not None
 
     def ask_add(self, repo: str, tag: str, kind: str, text: str,
                 depends_on: Sequence[str] = ()) -> tuple[bool, str]:

@@ -87,12 +87,18 @@ def summary(plan: Plan, doc: dict[str, Any], cfg: Config, now: dt.datetime) -> d
                  for e in cfg.budgets})
     load = engine.engine_load(plan, doc) if cfg.engine_caps else {}
     pm = doc.get("pm", {})
+    if pm.get("registry_loss"):
+        attention.append(f"PM {pm.get('target', '?')} missing from session-coord; run "
+                         f"`{pm['registry_loss']}` in its pane")
     if pm.get("status") == "dead" and pm.get("dead_ask"):
         attention.append(f"PM gone; asked {pm['dead_ask']} to run `zamu pm restart {plan.name}`")
     if pm.get("ask_error"):
         attention.append(f"PM recovery escalation failed: {_short(pm['ask_error'], 70)}")
     attention += [_short(a, 220) for a in prwatch.attention(plan, doc, sts)]
     for wid, worker in doc.get("workers", {}).items():
+        if worker.get("registry_loss"):
+            attention.append(f"worker {wid} missing from session-coord; run "
+                             f"`{worker['registry_loss']}` in its pane")
         bell = worker.get("doorbell", {})
         if bell.get("attention") and any(sts.get(i) in graph.ACTIVE for i in worker.get("items", [])):
             attention.append(_short(bell["attention"], 220))

@@ -542,6 +542,27 @@ def pulse(plan: Plan, plan_dir: Path, cfg: Config, world: World,
             if it.repo not in live_by_repo:
                 live_by_repo[it.repo] = world.coord.live_sessions(it.repo)
 
+    registry_proofs: dict[str, str] = {}
+    registry_seen: dict[str, tuple[int, str]] = {}
+    for wid, worker in snap.get("workers", {}).items():
+        if worker.get("worker") == "retired" or not worker.get("session"):
+            continue
+        repo = next((plan.items[i].repo for i in worker.get("items", []) if i in plan.items), "")
+        if not repo:
+            continue
+        if repo not in live_by_repo:
+            live_by_repo[repo] = world.coord.live_sessions(repo)
+        live = live_by_repo[repo]
+        rows = getattr(world.coord, "last_rows_by_repo", {}).get(repo, [])
+        row = next((r for r in rows if r.get("session_id") == worker["session"]
+                    and r.get("pane") == worker.get("pane")), None)
+        if row and isinstance(row.get("claude_pid"), int):
+            registry_seen[wid] = row["claude_pid"], str(row.get("pid_started", ""))
+        registry_proofs[wid] = _registry_loss(
+            repo, worker["session"], worker.get("pane", ""), worker.get("engine", "claude"),
+            None if live is None else worker["session"] in live, world,
+            worker.get("coord_pid"), worker.get("coord_start", ""))
+
     target_probes: dict[str, tuple[dict[str, Any], Any]] = {}
     ask_queues: dict[str, set[str] | None] = {}
     for iid, it in plan.items.items():
@@ -675,6 +696,11 @@ def pulse(plan: Plan, plan_dir: Path, cfg: Config, world: World,
                 continue
             worker = _liveness(rec, live_by_repo.get(it.repo) if rec.get("session") else None,
                                world, now, grace)
+            proof_worker = snap.get("workers", {}).get(rec.get("wid", ""), {})
+            if (registry_proofs.get(rec.get("wid", "")) and
+                    (rec.get("session"), rec.get("pane")) ==
+                    (proof_worker.get("session"), proof_worker.get("pane"))):
+                worker = "live"
             if worker != rec.get("worker"):
                 if worker == "dead":
                     changes.append(f"{iid} worker gone")
@@ -684,6 +710,20 @@ def pulse(plan: Plan, plan_dir: Path, cfg: Config, world: World,
                 doc["workers"][rec["wid"]]["worker"] = worker
 
         _check_idle_workers(plan, plan_dir, doc, idle_proofs, now)
+        for wid, command in registry_proofs.items():
+            worker = doc.get("workers", {}).get(wid)
+            old = snap.get("workers", {}).get(wid, {})
+            if not worker or _worker_identity(worker) != _worker_identity(old):
+                continue
+            if wid in registry_seen:
+                worker["coord_pid"], worker["coord_start"] = registry_seen[wid]
+            if command and worker.get("registry_loss") != command:
+                changes.append(f"worker {wid} missing from session-coord; run `{command}` in its pane")
+            if command:
+                worker["registry_loss"] = command
+                worker["worker"] = "live"
+            else:
+                worker.pop("registry_loss", None)
 
         changes += _pins(plan, plan_dir, doc, pin_values, now)
         pr_owed: list[tuple[str, str, str, str]] = []
@@ -965,6 +1005,47 @@ def _liveness(rec: dict[str, Any], live: set[str] | None, world: World, now: dt.
     if launched and now - launched < grace:
         return "starting"
     return "dead"
+
+
+def _registry_loss(repo: str, sid: str, pane: str, engine: str,
+                   registered: bool | None, world: World,
+                   expected_pid: int | None = None, expected_start: str = "") -> str:
+    """A repair command only when a missing board entry has a live engine in its pane."""
+    if registered is not False or not sid or not pane or engine not in ("claude", "codex"):
+        return ""
+    root = world.pane_pid(pane)
+    ps = world.scan() if root is not None else None
+    if root is None or ps is None:
+        return ""
+    children: dict[int, list[procs_mod.Proc]] = {}
+    by_pid = {p.pid: p for p in ps}
+    for proc in ps:
+        children.setdefault(proc.ppid, []).append(proc)
+    queue = [root]
+    seen: set[int] = set()
+    pid = None
+    while queue:
+        current = queue.pop(0)
+        if current in seen:
+            continue
+        seen.add(current)
+        proc = by_pid.get(current)
+        if proc and proc.cmd and Path(proc.cmd.split()[0]).name == engine:
+            pid = current
+            break
+        queue.extend(child.pid for child in children.get(current, []))
+    if pid is None:
+        return ""
+    if expected_pid is not None:
+        if pid != expected_pid:
+            return ""  # the pane now holds a different engine session
+        if expected_start.startswith("proc:") and str(by_pid[pid].start) != expected_start[5:]:
+            return ""  # the numeric pid was reused
+    elif world.pane_has_session(pane, sid) is not True:
+        return ""  # no saved process identity and no token in the pane
+    args = ["session-coord", "register", "--repo", repo, "--session", sid,
+            "--pane", pane, "--engine", engine, "--pid", str(pid)]
+    return shlex.join(args)
 
 
 def _idle_worker_status(plan: Plan, w: dict[str, Any], world: World,
@@ -2014,6 +2095,9 @@ def _register_worker(doc: dict[str, Any], wid: str, engine: str, session: str, p
                      worktree: str, item: str = "", ours: bool = False, token: str = "",
                      note: str = "") -> dict[str, Any]:
     w = doc.setdefault("workers", {}).setdefault(wid, {"items": []})
+    if (w.get("session"), w.get("pane"), w.get("engine")) != (session, pane, engine):
+        for field_name in ("coord_pid", "coord_start", "registry_loss"):
+            w.pop(field_name, None)
     w.update({k: v for k, v in {"engine": engine, "session": session, "pane": pane,
                                 "worktree": worktree, "note": note, "token": token}.items() if v})
     if ours:
@@ -2282,6 +2366,7 @@ def worker_retire(plan: Plan, plan_dir: Path, world: World, wid: str,
                 raise EngineError(f"could not remove worker {wid}'s worktree: {(err or out).strip()}")
             tree_removed = True
         w["worker"] = "retired"
+        w.pop("registry_loss", None)
         w["retired_at"] = _iso(world.now())
         _event(plan_dir, world.now(), "", "worker-retire", wid=wid, pane=pane, worktree=tree,
                keep_worktree=keep_worktree)
@@ -2992,6 +3077,12 @@ def prepare_pm(plan: Plan, plan_dir: Path, cfg: Config, world: World, action: st
             raise EngineError(f"could not check whether PM {target} is alive; retry when session-coord answers.")
         if live:
             raise EngineError(f"PM {target} is still alive; close it before starting another.")
+        repair = _registry_loss(repo, pm.get("session") or target, pm.get("pane", ""),
+                                "claude", live, world, pm.get("coord_pid"),
+                                pm.get("coord_start", ""))
+        if repair:
+            raise EngineError(f"PM {target} is still running in pane {pm['pane']}, but is missing "
+                              f"from session-coord; run `{repair}` in its pane.")
     elif action == "restart":
         raise EngineError("no PM has been attached to restart; use `zamu pm start`.")
     return replace(launch_mod.plan_pm_launch(plan, repo, session, cfg.engines["claude"]),
@@ -3013,6 +3104,8 @@ def commit_pm(plan: Plan, plan_dir: Path, cfg: Config, world: World,
         doc["pm"] = {**pm, "repo": ln.worktree, "target": ln.pm_target, "pane": got.get("pane", ""),
                      "tmux_session": ln.tmux_session,
                      "status": "starting", "since": _iso(world.now())}
+        for field_name in ("session", "coord_pid", "coord_start", "registry_loss"):
+            doc["pm"].pop(field_name, None)
     return got
 
 
@@ -3026,19 +3119,36 @@ def check_pm(plan: Plan, plan_dir: Path, cfg: Config, world: World) -> list[str]
     alive = world.coord.live_target(repo, target)
     if alive is None:
         return []  # not seeing the board is not proof of death
+    loss = _registry_loss(repo, recorded.get("session") or target,
+                          recorded.get("pane", ""), "claude", alive, world,
+                          recorded.get("coord_pid"), recorded.get("coord_start", ""))
     now = world.now()
     changes = []
     with store.transaction(plan_dir) as doc:
         pm = doc.get("pm", {})
-        if pm.get("repo") != repo or pm.get("target") != target:
+        if (pm.get("repo") != repo or pm.get("target") != target or
+                pm.get("pane", "") != recorded.get("pane", "")):
             return []  # an attach or launch changed the PM while we looked
-        if alive:
+        if alive or loss:
             if pm.get("status") != "live":
                 changes.append("PM seen alive")
             pm["status"] = "live"
             pm.pop("dead_ask", None)
             pm.pop("ask_error", None)
+            row = getattr(world.coord, "last_target_row", None) if alive else None
+            if row and row.get("session_id") and row.get("pane") == pm.get("pane"):
+                pm["session"] = row["session_id"]
+                if isinstance(row.get("claude_pid"), int):
+                    pm["coord_pid"] = row["claude_pid"]
+                    pm["coord_start"] = str(row.get("pid_started", ""))
+            if loss:
+                if pm.get("registry_loss") != loss:
+                    changes.append(f"PM {target} missing from session-coord; run `{loss}` in its pane")
+                pm["registry_loss"] = loss
+            else:
+                pm.pop("registry_loss", None)
             return changes
+        pm.pop("registry_loss", None)
         since = _parse(pm.get("since", ""))
         if (pm.get("status") == "starting" and since and
                 now - since < dt.timedelta(minutes=cfg.launch_grace_minutes)):
