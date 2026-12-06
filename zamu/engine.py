@@ -1245,14 +1245,23 @@ def _quiet_panes(plan: Plan, doc: dict[str, Any], sts: dict[str, str], world: Wo
     for iid in plan.items:
         rec = doc["items"].get(iid, {})
         if sts[iid] == "running" and rec.get("pane") and rec.get("worker") != "dead":
-            t = world.pane_activity(rec["pane"])
+            pane = rec["pane"]
+            claude = rec.get("engine", "claude") == "claude"
+            capture = world.pane_capture(pane) if claude else None
+            if capture is not None and claude:
+                if pane_mod.trust_dialog(capture):
+                    rec["trust_dialog"] = True
+                else:
+                    rec.pop("trust_dialog", None)
+            t = world.pane_activity(pane)
             if t is not None:
                 rec["pane_activity"] = t
             if t is not None and (now.timestamp() - t) / 60 >= cfg.pane_quiet_minutes:
-                capture = world.pane_capture(rec["pane"])
+                if not claude:
+                    capture = world.pane_capture(pane)
                 if capture is not None:
                     rec["pane_shells_running"] = pane_mod.background_shells_running(capture)
-                if rec.get("pane_shells_running"):
+                if rec.get("pane_shells_running") or rec.get("trust_dialog"):
                     rec.pop("pane_quote", None)
                     continue
                 quote = pane_mod.last_visible_line(capture) if capture is not None else None
@@ -1968,6 +1977,7 @@ def commit_launch(plan: Plan, plan_dir: Path, cfg: Config, world: World,
                     "worker": "starting"})
         rec.pop("pane_activity", None)
         rec.pop("pane_quote", None)
+        rec.pop("trust_dialog", None)
         if engine != "claude":
             rec["session"] = ""
             rec["token"] = ln.token

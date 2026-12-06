@@ -8,6 +8,13 @@ from zamu import pane
 FIXTURES = Path(__file__).parent / "fixtures"
 
 
+def test_claude_trust_dialog_matches_a_live_visible_capture():
+    capture = (FIXTURES / "claude_trust_pane.txt").read_text()
+    assert pane.trust_dialog(capture)
+    assert not pane.trust_dialog("The worker explained how to trust this folder.\n❯ ")
+    assert not pane.trust_dialog("Accessing workspace:\nYes, I trust this folder\n❯ ")
+
+
 def test_claude_completion_verbs_are_status_not_worker_words():
     for verb in ("Churned", "Cogitated", "Brewed", "Worked"):
         capture = ("I'm continuing with the acceptance tests.\n"

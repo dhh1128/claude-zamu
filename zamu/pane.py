@@ -18,6 +18,14 @@ UNSENT_PREFIX = '(unsent input: "'
 UNSENT_SUFFIX = '")'
 
 
+def trust_dialog(capture: str) -> bool:
+    """Recognize Claude Code's visible workspace trust choice, not prose about trust."""
+    lines = {ANSI.sub("", raw).strip().strip(BOX + " ").removeprefix("❯").strip()
+             for raw in capture.splitlines()}
+    return {"Accessing workspace:", "No, exit", "Yes, I trust this folder",
+            "Enter to confirm · Esc to cancel"} <= lines
+
+
 def _chrome(line: str) -> bool:
     return (not line or line.startswith(("❯", "›", "⏵", "? for shortcuts",
                                          "shift+tab to cycle", "Tip:", "+ Show details",

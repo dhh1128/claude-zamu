@@ -52,6 +52,8 @@ def key(line: str) -> str:
         # Who has been told changes as delivery happens; the news itself is the identity, and
         # its PR number is part of it, so digits stay.
         return PR_TAIL.sub("", line)
+    if ": trust dialog in pane " in line:
+        return line  # a new pane is a new launch and needs its own notice
     if ": pane quiet " in line:
         line = line.split("; last visible: ", 1)[0]
     return DIGITS.sub("#", line)

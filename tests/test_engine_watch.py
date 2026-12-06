@@ -79,6 +79,30 @@ def test_a_quiet_pane_is_flagged_unless_the_worker_said_it_is_waiting(tmp_path):
     assert not any("pane quiet" in a for a in att)
 
 
+def test_trust_dialog_is_attention_on_first_pulse_and_clears_when_it_goes(tmp_path):
+    plan = _setup(tmp_path)
+    capture = (Path(__file__).parent / "fixtures" / "claude_trust_pane.txt").read_text()
+    activity = T0.timestamp()  # no quiet threshold has passed
+    engine.pulse(plan, tmp_path, Config(), _world(T0, [], activity, capture=capture))
+    att = render.summary(plan, store.read(tmp_path), Config(), T0)["attention"]
+    assert "a: trust dialog in pane %5; Claude Code is waiting for folder trust" in att
+    assert not any("pane quiet" in line for line in att)
+
+    engine.pulse(plan, tmp_path, Config(), _world(T0, [], activity, capture=None))
+    assert "a: trust dialog in pane %5; Claude Code is waiting for folder trust" in \
+        render.summary(plan, store.read(tmp_path), Config(), T0)["attention"]
+
+    engine.pulse(plan, tmp_path, Config(), _world(T0, [], activity, capture="❯ Ready\n"))
+    assert not any("trust dialog" in line for line in
+                   render.summary(plan, store.read(tmp_path), Config(), T0)["attention"])
+
+    old_activity = (T0 - dt.timedelta(minutes=50)).timestamp()
+    engine.pulse(plan, tmp_path, Config(), _world(T0, [], old_activity, capture=capture))
+    att = render.summary(plan, store.read(tmp_path), Config(), T0)["attention"]
+    assert any("trust dialog in pane %5" in line for line in att)
+    assert not any("pane quiet" in line for line in att)
+
+
 def test_waiting_and_parked_items_do_not_stall(tmp_path):
     plan = _setup(tmp_path)
     old = (T0 - dt.timedelta(hours=5)).isoformat()
