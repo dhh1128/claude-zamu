@@ -92,6 +92,72 @@ def test_prior_rung_unread_batch_suppresses_an_extra_ring(tmp_path):
     assert sent == []
 
 
+def test_successful_codex_submit_confirms_ring_and_suppresses_next_tell(tmp_path):
+    plan, d = setup(tmp_path)
+    coord = Coord()
+    w, sent = world(coord)
+    engine.tell(plan, d, w, "a", "first")
+    assert sent == [("%9", " >>> session-coord inbox"), ("%9", None)]
+    engine.doorbell_pass(plan, d, w)  # the composer has cleared, but mail is still unread
+    bell = store.read(d)["workers"]["w"]["doorbell"]
+    assert bell["state"] == "submitted"
+    assert bell["rung_ids"] == ["m1"]
+    assert "attention" not in bell
+    engine.tell(plan, d, w, "a", "second")
+    assert len(sent) == 2
+    assert "attention" not in store.read(d)["workers"]["w"]["doorbell"]
+
+
+def test_second_tell_before_watch_confirms_empty_composer_without_extra_ring(tmp_path):
+    plan, d = setup(tmp_path)
+    coord = Coord()
+    w, sent = world(coord)
+    engine.tell(plan, d, w, "a", "first")
+    engine.tell(plan, d, w, "a", "second")
+    assert len(sent) == 2
+    bell = store.read(d)["workers"]["w"]["doorbell"]
+    assert bell["state"] == "submitted" and "attention" not in bell
+
+
+def test_empty_composer_does_not_confirm_a_failed_send(tmp_path):
+    plan, d = setup(tmp_path)
+    coord = Coord()
+    w, _ = world(coord)
+    w.pane_send = lambda pane, text: False
+    engine.tell(plan, d, w, "a", "first")
+    engine.doorbell_pass(plan, d, w)
+    bell = store.read(d)["workers"]["w"]["doorbell"]
+    assert bell["state"] == "unconfirmed"
+    assert "send failed" in bell["attention"]
+    assert "rung_ids" not in bell
+
+
+def test_empty_composer_after_crash_before_enter_stays_unconfirmed(tmp_path):
+    plan, d = setup(tmp_path)
+    coord = Coord()
+    w, _ = world(coord)
+    with store.transaction(d) as doc:
+        doc["workers"]["w"]["doorbell"] = {"state": "unconfirmed", "pane": "%9",
+                                                "session": "sid", "repo": "/r",
+                                                "batch_ids": ["m1"], "enter_sent": False}
+    engine.doorbell_pass(plan, d, w)
+    bell = store.read(d)["workers"]["w"]["doorbell"]
+    assert bell["state"] == "unconfirmed" and "rung_ids" not in bell
+    assert "%9" in bell["attention"]
+
+
+def test_busy_codex_capture_does_not_create_false_changed_composer_attention(tmp_path):
+    plan, d = setup(tmp_path)
+    coord = Coord()
+    w, _ = world(coord)
+    engine.tell(plan, d, w, "a", "first")
+    w.pane_capture = lambda p: None
+    engine.doorbell_pass(plan, d, w)
+    bell = store.read(d)["workers"]["w"]["doorbell"]
+    assert bell["state"] == "unconfirmed"
+    assert "attention" not in bell
+
+
 def test_cap_waits_then_rings_once_when_window_opens_if_still_unread(tmp_path):
     plan, d = setup(tmp_path)
     coord = Coord()
@@ -139,6 +205,18 @@ def test_review_codex_worker_with_only_a_pane_resolves_its_inbox(tmp_path):
     assert store.read(d)["items"]["a"]["review_unread_since"] == NOW.isoformat()
 
 
+def test_item_only_review_worker_counts_unread_mail(tmp_path):
+    plan, d = setup(tmp_path)
+    coord = Coord()
+    w, _ = world(coord)
+    with store.transaction(d) as doc:
+        doc.pop("workers")
+    engine.doorbell_pass(plan, d, w)
+    assert store.read(d)["items"]["a"]["review_unread_since"] == NOW.isoformat()
+    assert engine.wait_rounds(plan, d, engine.World(now=lambda: NOW + dt.timedelta(minutes=31),
+                                                    pane_capture=lambda p: FIXTURE.read_text()))
+
+
 def test_next_watch_pass_submits_exact_pending_once(tmp_path):
     plan, d = setup(tmp_path)
     coord = Coord()
@@ -150,6 +228,32 @@ def test_next_watch_pass_submits_exact_pending_once(tmp_path):
     engine.doorbell_pass(plan, d, w)
     assert sent == [("%9", None)]
     assert store.read(d)["workers"]["w"]["doorbell"]["state"] == "submitted"
+
+
+def test_next_unread_batch_can_retry_after_prior_batch_was_read(tmp_path):
+    plan, d = setup(tmp_path)
+    coord = Coord()
+    w, sent = world(coord, capture=FIXTURE.read_text())
+    engine.tell(plan, d, w, "a", "first")
+    assert sent == [("%9", None)]
+    coord.ids.clear()
+    engine.doorbell_pass(plan, d, w)
+    bell = store.read(d)["workers"]["w"]["doorbell"]
+    assert "submit_retried" not in bell and "state" not in bell
+    w.pane_capture = lambda p: "› Ask Codex to do anything"
+    engine.tell(plan, d, w, "a", "second")
+    assert sent[-2:] == [("%9", " >>> session-coord inbox"), ("%9", None)]
+
+
+def test_new_batch_rings_even_without_an_empty_inbox_watch_pass(tmp_path):
+    plan, d = setup(tmp_path)
+    coord = Coord()
+    w, sent = world(coord, capture=FIXTURE.read_text())
+    engine.tell(plan, d, w, "a", "first")
+    coord.ids.clear()  # the recipient drained the first batch between watch passes
+    w.pane_capture = lambda p: "› Ask Codex to do anything"
+    engine.tell(plan, d, w, "a", "second")
+    assert sent[-2:] == [("%9", " >>> session-coord inbox"), ("%9", None)]
 
 
 def test_changed_composer_raises_pane_attention_without_submitting(tmp_path):

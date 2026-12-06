@@ -244,6 +244,39 @@ def test_coord_files_without_session_coord_ringing_for_zamu_path():
     assert "--no-ring" in seen[0]
 
 
+def test_old_session_coord_rejecting_no_ring_retries_once_with_its_own_ring():
+    seen = []
+
+    def run(argv):
+        seen.append(argv)
+        if "--no-ring" in argv:
+            return 2, "", "session-coord msg: error: unrecognized arguments: --no-ring"
+        return 0, "filed for worker and rang (%5)", ""
+
+    coord = Coord(run=run, binary="session-coord")
+    assert coord.msg("/r", "sid-1", "Hello", worker=True, no_ring=True) == (
+        True, "filed for worker and rang (%5)")
+    assert len(seen) == 2 and "--no-ring" not in seen[1]
+
+
+def test_old_session_coord_rejecting_both_optional_flags_falls_back_once_each():
+    seen = []
+
+    def run(argv):
+        seen.append(argv)
+        if "--no-ring" in argv:
+            return 2, "", "session-coord msg: error: unrecognized arguments: --no-ring"
+        if "--worker" in argv:
+            return 2, "", "session-coord msg: error: unrecognized arguments: --worker"
+        return 0, "filed for worker and rang (%5)", ""
+
+    coord = Coord(run=run, binary="session-coord")
+    assert coord.msg("/r", "sid-1", "Hello", worker=True, no_ring=True)[0]
+    assert len(seen) == 3
+    assert all("--no-ring" not in argv for argv in seen[1:])
+    assert "--worker" not in seen[-1]
+
+
 def test_coord_unread_ids_distinguishes_empty_from_unreadable():
     coord = Coord(run=lambda argv: (0, "#ids a b\nmail body\n", ""), binary="session-coord")
     assert coord.unread_ids("/r", "sid-1") == {"a", "b"}

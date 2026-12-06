@@ -115,18 +115,31 @@ class Coord:
 
     def msg(self, repo: str, target: str, text: str, worker: bool = False,
             no_ring: bool = False) -> tuple[bool, str]:
-        """`worker` charges the doorbell to session-coord's per-worker budget, three an hour for
-        each worker, so a PM's rings to its workers leave its own budget for peers (2026-11-12).
-        An older session-coord refuses the flag at argument parsing, before anything is filed,
-        so retrying without it cannot deliver twice."""
-        argv = ["msg", "--repo", repo] + (["--worker"] if worker else [])
-        if no_ring:
-            argv.append("--no-ring")
-        argv += [target, text]
-        r = self._call(argv)
-        if worker and r is not None and r[0] == 2 and _rejects_worker_flag(r[2] or ""):
-            r = self._call(["msg", "--repo", repo] + (["--no-ring"] if no_ring else [])
-                           + [target, text])
+        """File mail, optionally asking session-coord to leave ringing to zamu.
+
+        When it does ring, `worker` charges the per-worker budget rather than the PM's. Older
+        installations may reject `--no-ring` or `--worker` during argument parsing, before
+        filing, so each rejected flag can be removed once without delivering duplicate mail.
+        """
+        use_worker, use_no_ring = worker, no_ring
+        r = None
+        # argparse rejects unknown flags before filing. An older plugin can lack either flag;
+        # retry each rejected flag once, without risking duplicate mail.
+        for _ in range(3):
+            argv = ["msg", "--repo", repo]
+            if use_worker:
+                argv.append("--worker")
+            if use_no_ring:
+                argv.append("--no-ring")
+            r = self._call([*argv, target, text])
+            if r is None or r[0] != 2:
+                break
+            if use_no_ring and _rejects_flag(r[2], "--no-ring"):
+                use_no_ring = False
+            elif use_worker and _rejects_flag(r[2], "--worker"):
+                use_worker = False
+            else:
+                break
         if r is None:
             return False, "session-coord could not be run"
         rc, out, err = r
@@ -173,9 +186,13 @@ def _rejects_worker_flag(stderr: str) -> bool:
     """argparse's own refusal of the flag, and nothing else. Matching any stderr that mentioned
     `--worker` let an operational error whose text held a path like `/tmp/pr--worker` trigger
     the retry (hostile pass, 2026-11-12)."""
+    return _rejects_flag(stderr, "--worker")
+
+
+def _rejects_flag(stderr: str, flag: str) -> bool:
     for line in stderr.splitlines():
         m = re.match(r"session-coord(?: \w+)?: error: unrecognized arguments: (.*)$", line)
-        if m and "--worker" in m.group(1).split():
+        if m and flag in m.group(1).split():
             return True
     return False
 
