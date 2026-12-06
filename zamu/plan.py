@@ -420,5 +420,9 @@ def load(path: Path, name: str | None = None) -> Plan:
         source = path.read_bytes()
     except FileNotFoundError:
         raise PlanError(f"no plan at {path}.") from None
-    return replace(parse(source.decode(), path, name),
+    try:
+        text = source.decode("utf-8")
+    except UnicodeDecodeError as e:
+        raise PlanError(f"could not decode plan at {path} as UTF-8: {e}") from None
+    return replace(parse(text, path, name),
                    source_hash=hashlib.sha256(source).hexdigest())

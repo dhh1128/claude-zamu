@@ -174,6 +174,27 @@ def test_done_from_file_checks_oracle(tmp_path):
     assert rec["oracle"]["ok"] is False
 
 
+def test_done_report_records_oracle_that_newly_closed_item(tmp_path):
+    plan, reports, world, _ = setup(tmp_path, "cmd:true")
+    world.oracle_run = lambda *args: (0, "")
+
+    engine.report(plan, tmp_path, world, "a", "done", "finished")
+
+    assert store.read(tmp_path)["items"]["a"]["state"] == "done"
+    event = [e for e in store.events(tmp_path, "a") if e["what"] == "report"][-1]
+    assert event["oracle"] == ["cmd:true"]
+
+
+def test_mark_and_verify_done_events_record_oracle_text(tmp_path):
+    plan, reports, world, _ = setup(tmp_path, "cmd:true")
+    engine.mark(plan, tmp_path, world, "a", "done", "checked by PM")
+    engine.verify(plan, tmp_path, world, "a", ok="evidence/run-1")
+
+    events = store.events(tmp_path, "a")
+    assert [e["oracle"] for e in events if e["what"] in ("mark", "verify")] == [
+        ["cmd:true"], ["cmd:true"]]
+
+
 def test_inactive_item_file_is_ignored(tmp_path):
     plan, reports, world, coord = setup(tmp_path)
     reports.write_text("2026-10-13T12:00:00+00:00 running from active\n")

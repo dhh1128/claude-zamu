@@ -2675,6 +2675,7 @@ def _apply_report(plan: Plan, plan_dir: Path, doc: dict[str, Any], iid: str, sta
     """Apply a command or file report while the plan transaction is held."""
     it = plan.items[iid]
     rec = _rec(doc, iid)
+    closed = False
     if rec.get("state") in graph.FINAL or it.pinned:
         outcome = f"{iid} is already {it.pinned or rec['state']}; report recorded only"
     elif state in FLAGS:
@@ -2688,6 +2689,7 @@ def _apply_report(plan: Plan, plan_dir: Path, doc: dict[str, Any], iid: str, sta
         _clear_flags(rec)
         if verdict is not None and verdict.ok is True:
             rec["state"] = "done"
+            closed = True
             rec.pop("reopened", None)
             rec.pop("stale", None)
             outcome = f"{iid} done; oracle agrees ({verdict.detail})" + (
@@ -2712,7 +2714,7 @@ def _apply_report(plan: Plan, plan_dir: Path, doc: dict[str, Any], iid: str, sta
         _add_evidence(doc, rec, evidence, "worker report", now)
     _event(plan_dir, now, iid, "report", state=state, line=line, outcome=outcome,
            pane=pane, from_pm=bool(pane and doc.get("pm", {}).get("pane") == pane),
-           **({"oracle": list(it.oracle)} if state == "done" and rec.get("state") == "done" else {}),
+           **({"oracle": list(it.oracle)} if closed else {}),
            **({"evidence": evidence} if evidence else {}))
     return outcome
 

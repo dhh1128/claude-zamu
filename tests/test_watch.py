@@ -153,6 +153,119 @@ def test_oracle_edit_during_watch_pass_cannot_complete_from_old_text(tmp_path):
                    (json.loads(line) for line in (d / "events.jsonl").read_text().splitlines()))
 
 
+def test_unreadable_plan_during_oracle_pass_does_not_complete(tmp_path):
+    d = _setup(tmp_path, autolaunch=False, items=1)
+    path = d / "plan.toml"
+    path.write_text(path.read_text().replace('oracle="manual"', 'oracle="cmd:old"'))
+    c, ran = FakeCoord(), []
+
+    def base_world():
+        world = _world(c, ran)()
+
+        def oracle_run(argv, cwd, timeout):
+            path.unlink()
+            return 0, ""
+
+        world.oracle_run = oracle_run
+        return world
+
+    t = watch.tick(d, config.load(), base_world, oracles_due=True)
+    assert t.plan_changed
+    assert store.read(d)["items"].get("i0", {}).get("state") != "done"
+
+
+def test_report_only_pass_uses_edited_oracle(tmp_path):
+    d = _setup(tmp_path, autolaunch=False, items=1)
+    path = d / "plan.toml"
+    path.write_text(path.read_text().replace('oracle="manual"', 'oracle="cmd:exit 1"'))
+    tree = tmp_path / "tree"
+    (tree / ".zamu").mkdir(parents=True)
+    reports = tree / ".zamu" / "reports"
+    with store.transaction(d) as doc:
+        doc["items"]["i0"] = {"state": "running", "worktree": str(tree)}
+    reports.write_text("2026-10-12T12:00:00+00:00 done first claim\n")
+    c, ran = FakeCoord(), []
+
+    watch.tick(d, config.load(), _world(c, ran), oracles_due=False)
+    assert store.read(d)["items"]["i0"]["state"] == "review"
+
+    path.write_text(path.read_text().replace('oracle="cmd:exit 1"', 'oracle="cmd:exit 0"'))
+    with reports.open("a") as f:
+        f.write("2026-10-12T12:01:00+00:00 done second claim\n")
+    watch.tick(d, config.load(), _world(c, ran), oracles_due=False)
+
+    assert store.read(d)["items"]["i0"]["state"] == "done"
+    done = [e for e in store.events(d, "i0") if e["what"] == "report" and
+            e.get("outcome", "").startswith("i0 done")]
+    assert done[-1]["oracle"] == ["cmd:exit 0"]
+
+
+def test_changed_plan_is_logged_and_pages_after_three_consecutive_aborts(tmp_path, monkeypatch):
+    d = _setup(tmp_path, autolaunch=False, items=1)
+    c, ran = FakeCoord(), []
+    engine.attach(d, engine.World(now=lambda: T0), str(tmp_path), "pm-x")
+    actual_pulse = engine.pulse
+    lines = []
+    monkeypatch.setattr(watch, "log", lines.append)
+    monkeypatch.setattr(engine, "pulse", lambda *a, **kw: {"plan_changed": True})
+
+    ticks = [watch.tick(d, config.load(), _world(c, ran), oracles_due=True)
+             for _ in range(4)]
+    assert len(lines) == 4
+    assert not ticks[0].news and not ticks[1].news
+    assert len(ticks[2].attention) == 1 and "plan p" in ticks[2].attention[0]
+    assert not ticks[3].attention
+    assert len(c.msgs) == 1
+
+    monkeypatch.setattr(engine, "pulse", actual_pulse)
+    watch.tick(d, config.load(), _world(c, ran), oracles_due=False)
+    assert "plan_change_aborts" not in store.read(d).get("watch", {})
+    monkeypatch.setattr(engine, "pulse", lambda *a, **kw: {"plan_changed": True})
+    for _ in range(3):
+        rearmed = watch.tick(d, config.load(), _world(c, ran), oracles_due=True)
+    assert rearmed.attention and len(c.msgs) == 2
+
+
+def test_run_retries_changed_plan_on_next_oracle_pass_without_launch(tmp_path, monkeypatch):
+    d = _setup(tmp_path, autolaunch=True, items=1)
+    path = d / "plan.toml"
+    path.write_text(path.read_text().replace('oracle="manual"', 'oracle="cmd:old"'))
+    c, ran = FakeCoord(), []
+    checked, due_values, first_ticks, out = [], [], [], []
+
+    def base_world():
+        world = _world(c, ran)()
+
+        def oracle_run(argv, cwd, timeout):
+            checked.append(argv[-1])
+            if argv[-1] == "old":
+                path.write_text(path.read_text().replace('oracle="cmd:old"',
+                                                        'oracle="cmd:new"'))
+            return 0, ""
+
+        world.oracle_run = oracle_run
+        return world
+
+    actual_cycle = watch.cycle
+
+    def observed_cycle(ref, cfg, base, due, notify=True):
+        due_values.append(due)
+        assert len(due_values) <= 2
+        ticks = actual_cycle(ref, cfg, base, due, notify)
+        if len(due_values) == 1:
+            first_ticks.extend(ticks)
+        return ticks
+
+    monkeypatch.setattr(watch, "cycle", observed_cycle)
+    assert watch.run(None, 0, 300, False, True, base_world, out.append) == 0
+    assert due_values == [True, True]
+    assert first_ticks[0].plan_changed and not first_ticks[0].launched
+    assert checked == ["old", "new"]
+    assert store.read(d)["items"]["i0"]["state"] == "done"
+    assert not any(argv[:2] == ["tmux", "new-window"] for argv in ran)
+    assert "i0 done" in out[0]
+
+
 def test_waiting_report_reaches_pm_once_and_stays_on_board(tmp_path):
     d = _setup(tmp_path, autolaunch=False)
     plan = watch.load(d / "plan.toml", "p")

@@ -5,7 +5,14 @@ from pathlib import Path
 
 import pytest
 
-from zamu.plan import PlanError, parse
+from zamu.plan import PlanError, load, parse
+
+
+def test_load_reports_invalid_utf8_as_plan_error(tmp_path):
+    path = tmp_path / "plan.toml"
+    path.write_bytes(b"\xff")
+    with pytest.raises(PlanError, match="could not decode"):
+        load(path)
 
 P = Path("/plans/x/plan.toml")
 

@@ -141,6 +141,21 @@ def world_for(doc: dict[str, Any], cfg: config.Config,
     return w
 
 
+def _notify_plan_change(t: Tick, plan_dir: Path, w: engine.World) -> None:
+    if not t.attention:
+        return
+    pm = store.read(plan_dir).get("pm", {})
+    if not pm.get("repo") or not pm.get("target") or pm.get("status") == "dead":
+        return
+    ok, why = w.coord.msg(pm["repo"], pm["target"], t.digest())
+    if not ok:
+        t.errors.append(f"could not message the PM: {why}")
+        return
+    with store.transaction(plan_dir) as doc:
+        if doc.get("watch", {}).get("plan_change_aborts", 0) >= 3:
+            doc["watch"]["plan_change_page_sent"] = True
+
+
 def tick(plan_dir: Path, cfg: config.Config, base_world: Callable[[], engine.World],
          oracles_due: bool, notify: bool = True, *, launch: bool = True,
          finish: bool = True) -> Tick:
@@ -156,7 +171,20 @@ def tick(plan_dir: Path, cfg: config.Config, base_world: Callable[[], engine.Wor
                           notify_parks=False, notify_reports=False)
     if pulsed.get("plan_changed"):
         t.plan_changed = True
+        with store.transaction(plan_dir) as doc:
+            watch_state = doc.setdefault("watch", {})
+            count = watch_state.get("plan_change_aborts", 0) + 1
+            watch_state["plan_change_aborts"] = count
+            page = count >= 3 and not watch_state.get("plan_change_page_sent")
+        log(f"plan {plan.name}: watch pass discarded because plan.toml changed or became unreadable ({count} consecutive)")
+        if page:
+            t.attention.append(f"plan {plan.name}: plan.toml changed or was unreadable during {count} consecutive watch passes; inspect the file and its editors")
+            if notify and finish:
+                _notify_plan_change(t, plan_dir, w)
         return t
+    with store.transaction(plan_dir) as doc:
+        doc.get("watch", {}).pop("plan_change_aborts", None)
+        doc.get("watch", {}).pop("plan_change_page_sent", None)
     t.changes += pulsed["changes"]
     t.rounds += pulsed.get("rounds", [])
     t.budget_readings = pulsed.get("budget_readings", {})
@@ -361,6 +389,8 @@ def cycle(ref: str | None, cfg: config.Config, base_world: Callable[[], engine.W
     for d in plan_dirs(None):
         try:
             t = tick(d, cfg, base_world, oracles_due, False, launch=False, finish=False)
+            if t.plan_changed and notify:
+                _notify_plan_change(t, d, world_for(store.read(d), cfg, base_world))
             plan = load(d / "plan.toml", name=d.name) if not t.errors and not t.plan_changed else None
             w = world_for(store.read(d), cfg, base_world) if plan else None
             entries.append((d, plan, w, t))
