@@ -56,6 +56,13 @@ def test_failed_list_panes_leaves_liveness_unknown(tmp_path, monkeypatch):
     assert cli._pane_has_session("%9", "worker-token") is None
 
 
+def test_worker_plan_option_works_before_or_after_action():
+    parser = cli.build_parser()
+    before = parser.parse_args(["worker", "--plan", "example", "retire", "wid"])
+    after = parser.parse_args(["worker", "retire", "wid", "--plan", "example"])
+    assert before.plan == after.plan == "example"
+
+
 def test_gone_pane_is_dead_and_can_be_retired_without_kill(tmp_path, monkeypatch):
     plan, repo, tree = setup_worker(tmp_path)
     fake_empty_display(tmp_path, monkeypatch, panes="%8\n")
@@ -392,6 +399,9 @@ def test_retire_removes_ignored_directory_with_valid_cachedir_tag(tmp_path):
     (target / "CACHEDIR.TAG").write_text("Signature: 8a477f597d28d172789f06886806bc55\n")
     (target / "debug").mkdir()
     (target / "debug" / "cargo.lock").write_text("regenerable")
+    porcelain = git("-C", str(tree), "status", "--porcelain", "--ignored", "--untracked-files=all")
+    assert "!! target/CACHEDIR.TAG" in porcelain.splitlines()
+    assert "!! target/debug/cargo.lock" in porcelain.splitlines()
     engine.worker_retire(plan, tmp_path, engine.World(scan=lambda: [], now=lambda: NOW,
                                                       pane_exists=lambda p: False), "cx")
     assert not tree.exists()
@@ -407,10 +417,29 @@ def test_retire_refuses_ignored_directory_with_invalid_cachedir_tag(tmp_path):
     target.mkdir()
     (target / "CACHEDIR.TAG").write_text("Signature: 8a477f597d28d172789f06886806bc55-not-valid\n")
     (target / "review.md").write_text("keep")
+    porcelain = git("-C", str(tree), "status", "--porcelain", "--ignored", "--untracked-files=all")
+    assert "!! target/review.md" in porcelain.splitlines()
     with pytest.raises(engine.EngineError, match="review.md"):
         engine.worker_retire(plan, tmp_path, engine.World(scan=lambda: [], now=lambda: NOW,
                                                           pane_exists=lambda p: False), "cx")
     assert tree.exists()
+
+
+def test_cachedir_tag_in_ancestor_allows_nested_ignored_files(tmp_path):
+    plan, repo, tree = setup_worker(tmp_path)
+    (repo / ".gitignore").write_text("target/\n")
+    git("-C", str(repo), "add", ".gitignore")
+    git("-C", str(repo), "commit", "-q", "-m", "ignore")
+    git("-C", str(tree), "merge", "-q", "--ff-only", "main")
+    target = tree / "target"
+    (target / "debug" / "build").mkdir(parents=True)
+    (target / "CACHEDIR.TAG").write_text("Signature: 8a477f597d28d172789f06886806bc55\n")
+    (target / "debug" / "build" / "object.o").write_bytes(b"\0")
+    porcelain = git("-C", str(tree), "status", "--porcelain", "--ignored", "--untracked-files=all")
+    assert "!! target/debug/build/object.o" in porcelain.splitlines()
+    engine.worker_retire(plan, tmp_path, engine.World(scan=lambda: [], now=lambda: NOW,
+                                                      pane_exists=lambda p: False), "cx")
+    assert not tree.exists()
 
 
 def test_retire_waits_briefly_for_signalled_pane_processes_to_exit(tmp_path):
@@ -419,15 +448,46 @@ def test_retire_waits_briefly_for_signalled_pane_processes_to_exit(tmp_path):
         doc["workers"]["cx"].update({"ours": True, "token": "launch-id"})
     root = procs_mod.Proc(pid=400, ppid=1, cwd=str(tree), cpu=0, start=1, cmd="bash")
     elapsed = [0.0]
-    scans = iter([[root], [root], [root], []])
+    scans = iter([[root], [root], [root], [], []])
+
+    def sleep(seconds):
+        with store.transaction(tmp_path, wait=0) as doc:
+            doc["concurrent_probe"] = True
+        elapsed[0] += seconds
+
     world = engine.World(now=lambda: NOW,
                          run=lambda a: (0, "", "") if a[0] == "tmux" else engine.launch_mod.default_run(a),
                          pane_has_session=lambda p, t: True, pane_pid=lambda p: 400,
                          scan=lambda: next(scans), monotonic=lambda: elapsed[0],
-                         sleep=lambda seconds: elapsed.__setitem__(0, elapsed[0] + seconds))
+                         sleep=sleep)
     engine.worker_retire(plan, tmp_path, world, "cx")
     assert elapsed[0] > 0
+    assert store.read(tmp_path)["concurrent_probe"] is True
     assert not tree.exists()
+
+
+def test_retire_rechecks_worker_state_after_releasing_lock_for_exit_wait(tmp_path):
+    plan, _, tree = setup_worker(tmp_path)
+    with store.transaction(tmp_path) as doc:
+        doc["workers"]["cx"].update({"ours": True, "token": "launch-id"})
+    root = procs_mod.Proc(pid=400, ppid=1, cwd=str(tree), cpu=0, start=1, cmd="bash")
+    elapsed = [0.0]
+    scans = iter([[root], [root], []])
+
+    def sleep(seconds):
+        with store.transaction(tmp_path, wait=0) as doc:
+            doc["workers"]["cx"]["items"].append("b")
+            doc["items"]["b"] = {"state": "running", "wid": "cx"}
+        elapsed[0] += seconds
+
+    world = engine.World(now=lambda: NOW,
+                         run=lambda a: (0, "", "") if a[0] == "tmux" else engine.launch_mod.default_run(a),
+                         pane_has_session=lambda p, t: True, pane_pid=lambda p: 400,
+                         scan=lambda: next(scans), monotonic=lambda: elapsed[0], sleep=sleep)
+    with pytest.raises(engine.EngineError, match="active item"):
+        engine.worker_retire(plan, tmp_path, world, "cx")
+    assert tree.exists()
+    assert store.read(tmp_path)["workers"]["cx"].get("worker") != "retired"
 
 
 def test_retire_keeps_worktree_with_ignored_work_and_live_peer(tmp_path):
@@ -446,6 +506,23 @@ def test_retire_keeps_worktree_with_ignored_work_and_live_peer(tmp_path):
     assert store.read(tmp_path)["workers"]["cx"]["worker"] == "retired"
     assert store.read(tmp_path)["items"]["b"]["state"] == "running"
     assert git("-C", str(repo), "branch", "--list", "a").strip() == "+ a"
+
+
+def test_retire_keep_worktree_still_closes_a_proven_pane(tmp_path):
+    plan, _, tree = setup_worker(tmp_path)
+    (tree / "peer-draft.md").write_text("in progress")
+    with store.transaction(tmp_path) as doc:
+        doc["workers"]["cx"].update({"ours": True, "token": "launch-id"})
+    calls = []
+    world = engine.World(now=lambda: NOW,
+                         run=lambda a: calls.append(list(a)) or ((0, "", "") if a[0] == "tmux" else engine.launch_mod.default_run(a)),
+                         pane_has_session=lambda pane, token: token == "launch-id",
+                         scan=lambda: pytest.fail("keeping a worktree must not inspect its processes"))
+    result = engine.worker_retire(plan, tmp_path, world, "cx", keep_worktree=True)
+    assert ["tmux", "kill-window", "-t", "%9"] in calls
+    assert (tree / "peer-draft.md").read_text() == "in progress"
+    assert "window closed" in result and "worktree kept" in result
+    assert store.read(tmp_path)["workers"]["cx"]["worker"] == "retired"
 
 
 def test_closing_a_proven_pane_does_not_excuse_another_process_in_the_tree(tmp_path):
@@ -476,7 +553,7 @@ def test_the_proven_panes_own_processes_do_not_block_retirement(tmp_path):
 
     world = engine.World(now=lambda: NOW, run=run, pane_has_session=lambda p, t: True,
                          pane_pid=lambda p: 400, scan=lambda: next(scans))
-    scans = iter([[root, kid], []])  # the window's processes end when it closes
+    scans = iter([[root, kid], [], []])  # the window's processes end when it closes
     engine.worker_retire(plan, tmp_path, world, "cx")
     assert not tree.exists()
 

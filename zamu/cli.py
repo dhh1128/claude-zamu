@@ -787,16 +787,23 @@ def build_parser() -> argparse.ArgumentParser:
     s.set_defaults(func=cmd_show)
     s = sub.add_parser("worker", help="register an agent someone else started, or list workers")
     plan_arg(s)
-    s.add_argument("action", choices=["add", "list", "retire", "park"])
-    s.add_argument("wid", nargs="?")
-    s.add_argument("--engine", default="claude", help="claude, codex, subagent, ...")
-    s.add_argument("--session", help="a claude session id, for liveness via session-coord")
-    s.add_argument("--pane", help="its tmux pane, for liveness via tmux")
-    s.add_argument("--worktree")
-    s.add_argument("--keep-worktree", action="store_true",
-                   help="retire the worker without removing its worktree")
-    s.add_argument("--note")
-    s.set_defaults(func=cmd_worker)
+    ws = s.add_subparsers(dest="action", required=True)
+    for action in ("add", "list", "retire", "park"):
+        w = ws.add_parser(action)
+        w.add_argument("--plan", default=argparse.SUPPRESS,
+                       help="plan name or path (default $ZAMU_PLAN, or the only plan)")
+        if action != "list":
+            w.add_argument("wid")
+        if action == "add":
+            w.add_argument("--engine", default="claude", help="claude, codex, subagent, ...")
+            w.add_argument("--session", help="a claude session id, for liveness via session-coord")
+            w.add_argument("--pane", help="its tmux pane, for liveness via tmux")
+            w.add_argument("--worktree")
+            w.add_argument("--note")
+        if action == "retire":
+            w.add_argument("--keep-worktree", action="store_true",
+                           help="retire the worker without removing its worktree")
+        w.set_defaults(func=cmd_worker)
     s = sub.add_parser("assign", help="give an item to a registered worker; prints its brief")
     plan_arg(s)
     s.add_argument("item")

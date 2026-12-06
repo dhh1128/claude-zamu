@@ -2100,71 +2100,81 @@ def worker_retire(plan: Plan, plan_dir: Path, world: World, wid: str,
         except (OSError, subprocess.TimeoutExpired) as e:
             raise EngineError(f"could not run {' '.join(argv[:2])} while retiring {wid}: {e}") from None
 
+    def checked_worker(doc: dict[str, Any]) -> dict[str, Any]:
+        worker = doc.get("workers", {}).get(wid)
+        if worker is None:
+            raise EngineError(f"no worker {wid!r} in plan {plan.name!r}.")
+        if worker.get("worker") == "retired":
+            raise EngineError(f"worker {wid} is already retired.")
+        sts = graph.states(plan, doc)
+        active = [i for i in worker.get("items", []) if sts.get(i) in graph.ACTIVE + graph.PARKED]
+        if active:
+            raise EngineError(f"worker {wid} has active item(s) {', '.join(active)}; finish them first.")
+        return worker
+
+    def checked_tree(doc: dict[str, Any], tree: str, repo: str) -> str:
+        if not tree or not Path(tree).exists() or keep_worktree:
+            return ""
+        if any(other != wid and Path(rec.get("worktree", "")).resolve() == Path(tree).resolve()
+               for other, rec in doc.get("workers", {}).items()
+               if rec.get("worktree") and rec.get("worker") != "retired"):
+            raise EngineError(f"worker {wid}'s worktree is shared with another worker.")
+        rc, out, err = run(["git", "-C", tree, "worktree", "list", "--porcelain"])
+        if rc != 0 or f"worktree {Path(tree).resolve()}\n" not in out:
+            raise EngineError(f"worker {wid}'s tree is not a linked git worktree: {err.strip()}")
+        main = out.splitlines()[0].removeprefix("worktree ")
+        if Path(tree).resolve() == Path(main).resolve() or (repo and Path(tree).resolve() == Path(repo).resolve()):
+            raise EngineError(f"worker {wid}'s worktree is the main checkout; cannot remove it.")
+        rc, out, err = run(["git", "-C", tree, "status", "--porcelain", "--untracked-files=all"])
+        if rc != 0:
+            raise EngineError(f"cannot inspect worker {wid}'s tree: {err.strip()}")
+        if out.strip():
+            raise EngineError(f"worker {wid}'s worktree is dirty; commit or clean it before retiring.")
+        worker = doc["workers"][wid]
+        current = next(((iid, doc.get("items", {}).get(iid, {}))
+                        for iid in reversed(worker.get("items", []))
+                        if doc.get("items", {}).get(iid, {}).get("worktree") == tree), None)
+        if current:
+            iid, rec = current
+            copied = discoveries.copied(plan_dir, iid, tree, rec)
+            if copied is None:
+                raise EngineError(f"cannot inspect worker {wid}'s discoveries; "
+                                  "not removing its worktree.")
+            if not copied:
+                raise EngineError(f"worker {wid}'s worktree has uncopied discoveries; "
+                                  f"reconcile and report {iid} again to copy them to "
+                                  f"{discoveries.path(plan_dir, iid)} before retiring.")
+        else:
+            copied = discoveries.copied(plan_dir, "", tree, {})
+            if copied is None:
+                raise EngineError(f"cannot inspect worker {wid}'s discoveries; "
+                                  "not removing its worktree.")
+            if not copied:
+                raise EngineError(f"worker {wid}'s worktree has uncopied discoveries; "
+                                  "move them to the plan directory before retiring.")
+        # `git worktree remove` deletes ignored files without asking. On 2026-11-05 that
+        # took a review synthesis and reports from a clean tree's `.ignored/`.
+        rc, out, err = run(["git", "-C", tree, "status", "--porcelain", "--ignored",
+                            "--untracked-files=all"])
+        if rc != 0:
+            raise EngineError(f"cannot inspect worker {wid}'s tree: {err.strip()}")
+        kept = [line[3:] for line in out.splitlines()
+                if line.startswith("!! ") and not _regenerable(line[3:], tree)
+                and not line[3:].startswith(".zamu/discoveries")]
+        if kept:
+            shown = ", ".join(kept[:5]) + (f" and {len(kept) - 5} more" if len(kept) > 5 else "")
+            raise EngineError(f"worker {wid}'s worktree holds ignored files that removing it "
+                              f"would delete: {shown}. Move them out or delete them, then retire.")
+        return main
+
     tree_removed = False
     window_closed = False
     with store.transaction(plan_dir) as doc:
-        w = doc.get("workers", {}).get(wid)
-        if w is None:
-            raise EngineError(f"no worker {wid!r} in plan {plan.name!r}.")
-        if w.get("worker") == "retired":
-            raise EngineError(f"worker {wid} is already retired.")
-        sts = graph.states(plan, doc)
-        active = [i for i in w.get("items", []) if sts.get(i) in graph.ACTIVE + graph.PARKED]
-        if active:
-            raise EngineError(f"worker {wid} has active item(s) {', '.join(active)}; finish them first.")
+        w = checked_worker(doc)
         tree = w.get("worktree", "")
         repo = next((plan.items[i].repo for i in w.get("items", []) if i in plan.items), "")
-        if tree and Path(tree).exists() and not keep_worktree:
-            if any(other != wid and Path(rec.get("worktree", "")).resolve() == Path(tree).resolve()
-                   for other, rec in doc.get("workers", {}).items()
-                   if rec.get("worktree") and rec.get("worker") != "retired"):
-                raise EngineError(f"worker {wid}'s worktree is shared with another worker.")
-            rc, out, err = run(["git", "-C", tree, "worktree", "list", "--porcelain"])
-            if rc != 0 or f"worktree {Path(tree).resolve()}\n" not in out:
-                raise EngineError(f"worker {wid}'s tree is not a linked git worktree: {err.strip()}")
-            main = out.splitlines()[0].removeprefix("worktree ")
-            if Path(tree).resolve() == Path(main).resolve() or (repo and Path(tree).resolve() == Path(repo).resolve()):
-                raise EngineError(f"worker {wid}'s worktree is the main checkout; cannot remove it.")
-            rc, out, err = run(["git", "-C", tree, "status", "--porcelain", "--untracked-files=all"])
-            if rc != 0:
-                raise EngineError(f"cannot inspect worker {wid}'s tree: {err.strip()}")
-            if out.strip():
-                raise EngineError(f"worker {wid}'s worktree is dirty; commit or clean it before retiring.")
-            current = next(((iid, doc.get("items", {}).get(iid, {}))
-                            for iid in reversed(w.get("items", []))
-                            if doc.get("items", {}).get(iid, {}).get("worktree") == tree), None)
-            if current:
-                iid, rec = current
-                copied = discoveries.copied(plan_dir, iid, tree, rec)
-                if copied is None:
-                    raise EngineError(f"cannot inspect worker {wid}'s discoveries; "
-                                      "not removing its worktree.")
-                if not copied:
-                    raise EngineError(f"worker {wid}'s worktree has uncopied discoveries; "
-                                      f"reconcile and report {iid} again to copy them to "
-                                      f"{discoveries.path(plan_dir, iid)} before retiring.")
-            else:
-                copied = discoveries.copied(plan_dir, "", tree, {})
-                if copied is None:
-                    raise EngineError(f"cannot inspect worker {wid}'s discoveries; "
-                                      "not removing its worktree.")
-                if not copied:
-                    raise EngineError(f"worker {wid}'s worktree has uncopied discoveries; "
-                                      "move them to the plan directory before retiring.")
-            # `git worktree remove` deletes ignored files without asking, and `status` above
-            # does not list them. On 2026-11-05 that took a review synthesis and its reports
-            # out of a "clean" tree's `.ignored/`. Caches a build regenerates are fine to lose.
-            rc, out, err = run(["git", "-C", tree, "status", "--porcelain", "--ignored",
-                                "--untracked-files=all"])
-            if rc != 0:
-                raise EngineError(f"cannot inspect worker {wid}'s tree: {err.strip()}")
-            kept = [line[3:] for line in out.splitlines()
-                    if line.startswith("!! ") and not _regenerable(line[3:], tree)
-                    and not line[3:].startswith(".zamu/discoveries")]
-            if kept:
-                shown = ", ".join(kept[:5]) + (f" and {len(kept) - 5} more" if len(kept) > 5 else "")
-                raise EngineError(f"worker {wid}'s worktree holds ignored files that removing it "
-                                  f"would delete: {shown}. Move them out or delete them, then retire.")
+        main = checked_tree(doc, tree, repo)
+        identity_record = {key: w.get(key) for key in ("worktree", "pane", "session", "token", "ours")}
         pane = w.get("pane", "")
         identity = (w.get("token") if w.get("ours") else "") or w.get("session", "")
         owned = world.pane_has_session(pane, identity) if pane and identity else None
@@ -2216,26 +2226,42 @@ def worker_retire(plan: Plan, plan_dir: Path, world: World, wid: str,
             elif world.pane_exists(pane) is not False:
                 raise EngineError(f"cannot prove pane {pane} still belongs to worker {wid}; "
                                   "close it manually before retiring.")
-        if tree and Path(tree).exists() and window_closed and not keep_worktree:
-            # A child that ignores hangup outlives its window, so the spared pane processes are
-            # checked again once the window is gone. The window stays closed; the tree stays.
-            deadline = world.monotonic() + 3
-            while True:
-                table = world.scan()
-                left = [p for p in (table or []) if procs_mod.under(p.path, str(Path(tree).resolve()))]
-                if table is None or not left or world.monotonic() >= deadline:
-                    break
-                remaining = deadline - world.monotonic()
-                if remaining <= 0:
-                    break
-                world.sleep(min(0.1, remaining))
-            if table is None or left:
-                who = ", ".join(f"{p.pid} ({p.cmd.split()[0] if p.cmd else '?'})" for p in left[:5])
-                raise EngineError(f"closed worker {wid}'s window, but "
-                                  + (f"{who} still works inside its worktree" if left else
-                                     "the process table could not be read afterwards")
-                                  + "; kept the tree. Retire again once that has ended.")
+    if tree and Path(tree).exists() and window_closed and not keep_worktree:
+        # A child that ignores hangup may outlive its window. Release the plan lock while
+        # waiting, then recheck both plan state and the tree before removing anything.
+        deadline = world.monotonic() + 3
+        while True:
+            table = world.scan()
+            left = [p for p in (table or []) if procs_mod.under(p.path, str(Path(tree).resolve()))]
+            if table is None or not left or world.monotonic() >= deadline:
+                break
+            remaining = deadline - world.monotonic()
+            if remaining <= 0:
+                break
+            world.sleep(min(0.1, remaining))
+        if table is None or left:
+            who = ", ".join(f"{p.pid} ({p.cmd.split()[0] if p.cmd else '?'})" for p in left[:5])
+            raise EngineError(f"closed worker {wid}'s window, but "
+                              + (f"{who} still works inside its worktree" if left else
+                                 "the process table could not be read afterwards")
+                              + "; kept the tree. Retire again once that has ended.")
+
+    with store.transaction(plan_dir) as doc:
+        w = checked_worker(doc)
+        if any(w.get(key) != value for key, value in identity_record.items()):
+            raise EngineError(f"worker {wid}'s identity or worktree changed while retiring; "
+                              "kept the tree. Retire again with the current record.")
         if tree and Path(tree).exists() and not keep_worktree:
+            main = checked_tree(doc, tree, repo)
+            table = world.scan()
+            if table is None:
+                raise EngineError(f"cannot read the process table to check that nothing works "
+                                  f"inside worker {wid}'s worktree; not removing it.")
+            left = [p for p in table if procs_mod.under(p.path, str(Path(tree).resolve()))]
+            if left:
+                pids = ", ".join(f"{p.pid} ({p.cmd.split()[0] if p.cmd else '?'})" for p in left[:5])
+                raise EngineError(f"processes are working inside worker {wid}'s worktree: {pids}; "
+                                  "end them or move them out before retiring.")
             rc, out, err = run(["git", "-C", main, "worktree", "remove", tree])
             if rc != 0:
                 raise EngineError(f"could not remove worker {wid}'s worktree: {(err or out).strip()}")

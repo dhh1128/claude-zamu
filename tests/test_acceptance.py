@@ -583,6 +583,14 @@ def test_worker_retire_command_can_keep_a_dirty_worktree(w):
     assert "spare (subagent)" not in w.zamu("board").stdout
 
 
+def test_keep_worktree_flag_is_rejected_for_other_worker_actions(w):
+    for action in ("add", "park", "list"):
+        args = ("worker", action, "spare", "--keep-worktree")
+        result = w.zamu(*args, check=False)
+        assert result.returncode == 2
+        assert "--keep-worktree" in result.stderr
+
+
 def test_a_codex_item_launches_codex_with_the_prompt_and_no_session_flag(w):
     Path(os.environ["ZAMU_CONFIG"]).write_text('[engines]\ncodex = ["codex", "--yolo"]\n')
     p = w.plan_dir / "plan.toml"
