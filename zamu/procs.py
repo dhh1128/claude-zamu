@@ -128,6 +128,26 @@ def is_claude(p: Proc) -> bool:
     return first.rsplit("/", 1)[-1] == "claude"
 
 
+def claim_roots(procs: Iterable[Proc], claims: Mapping[str, object]) -> dict[str, str]:
+    """Map each live descendant's pid:start key to its closest claimed ancestor's key."""
+    ps = list(procs)
+    by_pid = {p.pid: p for p in ps}
+    roots = {}
+    for p in ps:
+        child_key = p.key
+        seen = set()
+        while p.pid not in seen:
+            seen.add(p.pid)
+            if p.key in claims:
+                roots[child_key] = p.key
+                break
+            parent = by_pid.get(p.ppid)
+            if parent is None:
+                break
+            p = parent
+    return roots
+
+
 def analyse(procs: Iterable[Proc], trees: Mapping[str, tuple[str, str]],
             previous: Mapping[str, dict], now: float, idle_minutes: float,
             own_pids: Iterable[int] = (), protected: Iterable[int] | None = None,
@@ -146,6 +166,7 @@ def analyse(procs: Iterable[Proc], trees: Mapping[str, tuple[str, str]],
     known = identities or {}
     panes = pane_owners or {}
     claimed = claims or {}
+    claimed_roots = claim_roots(ps, claimed)
 
     def session_identity(p: Proc) -> tuple[str, str, str] | None:
         # Only session ids get a loose argv/environment match. Worker ids may be short words
@@ -162,21 +183,21 @@ def analyse(procs: Iterable[Proc], trees: Mapping[str, tuple[str, str]],
     def worker_identity(p: Proc) -> tuple[tuple[str, str, str] | None, bool]:
         """Use the closest known worker identity in this process's ancestry."""
         seen = set()
-        claim_identity = None
-        unreadable_environment = False
+        claim_identity = claimed.get(claimed_roots.get(p.key, ""))
+        first = True
         while p.pid not in seen:
             seen.add(p.pid)
-            unreadable_environment |= p.environ is None
             identity = known.get(worker_id(p)) or session_identity(p) or panes.get(p.pid)
             if identity:
                 return identity, False
-            if claim_identity is None:
-                claim_identity = claimed.get(p.key)
+            if p.environ is None:
+                return claim_identity, first and claim_identity is None
             parent = by_pid.get(p.ppid)
             if parent is None:
                 break
             p = parent
-        return claim_identity, unreadable_environment and claim_identity is None
+            first = False
+        return claim_identity, False
 
     skip = set(own_pids)
     guard = set(protected) if protected is not None else None
@@ -191,7 +212,8 @@ def analyse(procs: Iterable[Proc], trees: Mapping[str, tuple[str, str]],
             continue
         if identity and identity[2] in ("live", "unknown", "starting", "parked"):
             continue
-        stale_claim = p.key in claimed
+        claim_identity = claimed.get(claimed_roots.get(p.key, ""))
+        stale_claim = bool(claim_identity and identity == claim_identity)
         owner = next(((item, st) for root, (item, st) in trees.items() if under(p.path, root)),
                      None)
         if identity:
@@ -222,11 +244,15 @@ def analyse(procs: Iterable[Proc], trees: Mapping[str, tuple[str, str]],
 
 
 def next_cpu_record(procs: Iterable[Proc], previous: Mapping[str, dict], now: float,
-                    trees: Mapping[str, tuple[str, str]]) -> dict[str, dict]:
+                    trees: Mapping[str, tuple[str, str]],
+                    claims: Mapping[str, object] | None = None) -> dict[str, dict]:
     """What to remember for the next pulse: when each watched process's CPU last moved."""
+    ps = list(procs)
+    claimed_keys = claim_roots(ps, claims or {})
     rec = {}
-    for p in procs:
-        if not (any(under(p.path, r) for r in trees) or (p.deleted and "/.worktrees/" in p.path)):
+    for p in ps:
+        if not (p.key in claimed_keys or any(under(p.path, r) for r in trees)
+                or (p.deleted and "/.worktrees/" in p.path)):
             continue
         prev = previous.get(p.key)
         since = prev["since"] if prev and prev.get("cpu") == p.cpu else now

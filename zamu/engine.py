@@ -1061,12 +1061,22 @@ def _leftovers(plan: Plan, plan_dir: Path, doc: dict[str, Any], sts: dict[str, s
     epoch = now.timestamp()
     roots = world.pane_pids()
     pane_owners, claims = worker_process_owners(plan, plan_dir, doc, sts, world)
+    claim_wid = {key: wid for wid, w in doc.get("workers", {}).items()
+                 for key in w.get("claimed_pids", [])}
+    inherited = procs_mod.claim_roots(ps, claims)
+    for key, root in inherited.items():
+        wid = claim_wid.get(root)
+        if wid and key != root:
+            owned = doc["workers"][wid].setdefault("claimed_pids", [])
+            if key not in owned:
+                owned.append(key)
+    claims.update({key: claims[root] for key, root in inherited.items()})
     found = procs_mod.analyse(ps, t, doc.get("procs", {}), epoch, cfg.idle_minutes,
                               own_pids=(os.getpid(),),
                               protected=None if roots is None else procs_mod.protected_pids(ps, roots),
                               identities=worker_identities(plan, plan_dir, doc, sts),
                               plan_name=plan.name, pane_owners=pane_owners, claims=claims)
-    doc["procs"] = procs_mod.next_cpu_record(ps, doc.get("procs", {}), epoch, t)
+    doc["procs"] = procs_mod.next_cpu_record(ps, doc.get("procs", {}), epoch, t, claims=claims)
     before = {f["key"] for f in doc.get("leftovers", [])}
     doc["leftovers"] = [{"key": f.proc.key, "pid": f.proc.pid, "item": f.item,
                          "why": list(f.why), "cwd": f.proc.cwd, "cmd": f.proc.cmd[:120],
@@ -2261,6 +2271,7 @@ def report(plan: Plan, plan_dir: Path, world: World, iid: str, state: str, line:
             if pid not in by_pid:
                 raise EngineError(f"pid {pid} is not in the process table; no pid claimed")
             claim_keys.append(by_pid[pid].key)
+        claim_keys = list(procs_mod.claim_roots(ps, {key: True for key in claim_keys}))
     it = plan.items[iid]
     now = world.now()
     target = _wait_target(on, world.cwd(), it.repo, world) if on else None
@@ -2490,10 +2501,31 @@ def reap(plan: Plan, plan_dir: Path, cfg: Config, world: World, go: bool,
         raise EngineError("the process table cannot be read here (no /proc); nothing to reap.")
     doc = store.read(plan_dir)
     sts = graph.states(plan, doc)
+    now = world.now()
+    live_by_repo: dict[str, set[str] | None] = {}
+    for wid, w in doc.get("workers", {}).items():
+        if w.get("worker") == "retired":
+            continue
+        repo = next((plan.items[i].repo for i in w.get("items", []) if i in plan.items), "")
+        if w.get("session") and repo and repo not in live_by_repo:
+            live_by_repo[repo] = world.coord.live_sessions(repo)
+        w["worker"] = _liveness(w, live_by_repo.get(repo), world, now, dt.timedelta(0))
+        for iid in w.get("items", []):
+            rec = doc.get("items", {}).get(iid, {})
+            if rec.get("wid") == wid:
+                rec["worker"] = w["worker"]
+    for iid, it in plan.items.items():
+        rec = doc.get("items", {}).get(iid, {})
+        if rec.get("wid") in doc.get("workers", {}) or not (rec.get("session") or rec.get("pane")):
+            continue
+        if rec.get("session") and it.repo not in live_by_repo:
+            live_by_repo[it.repo] = world.coord.live_sessions(it.repo)
+        rec["worker"] = _liveness(rec, live_by_repo.get(it.repo), world, now, dt.timedelta(0))
     roots = world.pane_pids()
     pane_owners, claims = worker_process_owners(plan, plan_dir, doc, sts, world)
+    claims.update({key: claims[root] for key, root in procs_mod.claim_roots(ps, claims).items()})
     found = procs_mod.analyse(ps, trees(plan, doc, sts), doc.get("procs", {}),
-                              world.now().timestamp(), cfg.idle_minutes, own_pids=(os.getpid(),),
+                              now.timestamp(), cfg.idle_minutes, own_pids=(os.getpid(),),
                               protected=None if roots is None else procs_mod.protected_pids(ps, roots),
                               identities=worker_identities(plan, plan_dir, doc, sts),
                               plan_name=plan.name, pane_owners=pane_owners, claims=claims)

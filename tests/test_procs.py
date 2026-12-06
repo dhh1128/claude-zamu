@@ -134,6 +134,27 @@ def test_unknown_worker_or_unreadable_environment_cannot_prove_a_leftover():
                          plan_name="plan") == []
 
 
+def test_unreadable_root_ancestor_does_not_hide_an_orphan():
+    root = procs.Proc(1, 0, "/", 0, 1, "systemd", "", 60, environ=None)
+    orphan = P(90, WT, ppid=1, parent="systemd")
+    previous = {orphan.key: {"cpu": orphan.cpu, "since": 0.0}}
+    found = procs.analyse([root, orphan], TREES, previous, 3600, 30,
+                          plan_name="plan")
+    assert [f.proc.pid for f in found] == [90]
+
+
+def test_claim_covers_descendants_outside_trees_and_records_their_cpu():
+    ps = [P(80, "/elsewhere", ppid=1), P(81, "/elsewhere", ppid=80),
+          P(82, "/elsewhere", ppid=81)]
+    claims = {ps[0].key: ("plan", "a", "dead")}
+    previous = {p.key: {"cpu": p.cpu, "since": 0.0} for p in ps}
+    found = procs.analyse(ps, TREES, previous, 3600, 30,
+                          claims=claims, plan_name="plan")
+    assert {f.proc.pid for f in found} == {80, 81, 82}
+    assert set(procs.next_cpu_record(ps, {}, 3600, TREES, claims=claims)) == {
+        p.key for p in ps}
+
+
 def test_cpu_record_carries_since_forward_only_while_cpu_is_still():
     ps = [P(1, WT, cpu=10)]
     r1 = procs.next_cpu_record(ps, {}, 100.0, TREES)

@@ -301,6 +301,78 @@ def test_report_claims_detached_pid_until_worker_dies(tmp_path):
     assert [f["pid"] for f in store.read(tmp_path)["leftovers"]] == [80]
 
 
+def test_claimed_child_remains_owned_after_parent_exits(tmp_path):
+    plan = _setup(tmp_path)
+    root = Proc(80, 1, "/elsewhere", 10, 800, "setsid cargo test", "", 60)
+    child = Proc(81, 80, "/elsewhere", 10, 801, "test binary", "cargo", 60)
+    ps = [root]
+    w = _world(T0, [], panes=[])
+    w.scan = lambda: ps
+    engine.report(plan, tmp_path, w, "a", "running", "test continues", claim_pids=[80])
+    ps = [root, child]
+    engine.pulse(plan, tmp_path, Config(), w)
+    assert child.key in store.read(tmp_path)["workers"]["a"]["claimed_pids"]
+    with store.transaction(tmp_path) as doc:
+        doc["workers"]["a"]["worker"] = "retired"
+        doc["items"]["a"].update(worker="dead", state="done")
+    ps = [replace(child, ppid=1)]
+    engine.pulse(plan, tmp_path, Config(), w)
+    assert [f["pid"] for f in store.read(tmp_path)["leftovers"]] == [81]
+
+
+def test_reap_rechecks_stale_live_status_before_exempting_a_claim(tmp_path):
+    plan = _setup(tmp_path)
+    p = Proc(80, 1, "/elsewhere", 10, 800, "cargo test", "", 60)
+    w = _world(T0, [p], panes=[])
+    w.coord.live_sessions = lambda repo: set()
+    w.pane_has_session = lambda pane, sid: False
+    with store.transaction(tmp_path) as doc:
+        doc["workers"]["a"].update(worker="live", claimed_pids=[p.key])
+        doc["items"]["a"]["worker"] = "live"
+    lines = engine.reap(plan, tmp_path, Config(), w, False)
+    assert len(lines) == 1 and "pid 80" in lines[0]
+
+
+def test_reap_rechecks_stale_live_status_for_token_process(tmp_path):
+    plan = _setup(tmp_path)
+    p = Proc(80, 1, WT + " (deleted)", 10, 800, "sh -c zamu-worker:s1", "", 60)
+    w = _world(T0, [p], panes=[])
+    w.coord.live_sessions = lambda repo: set()
+    w.pane_has_session = lambda pane, sid: False
+    with store.transaction(tmp_path) as doc:
+        doc["workers"]["a"]["worker"] = "live"
+        doc["items"]["a"]["worker"] = "live"
+        doc["procs"] = {p.key: {"cpu": p.cpu, "since": T0.timestamp() - 3600}}
+    assert any("pid 80" in line for line in engine.reap(plan, tmp_path, Config(), w, False))
+
+
+def test_reap_rechecks_legacy_item_without_worker_registry(tmp_path):
+    plan = _setup(tmp_path)
+    p = Proc(80, 1, WT + " (deleted)", 10, 800, "sh -c zamu-worker:s1", "", 60)
+    w = _world(T0, [p], panes=[])
+    w.coord.live_sessions = lambda repo: set()
+    w.pane_has_session = lambda pane, sid: False
+    with store.transaction(tmp_path) as doc:
+        doc.pop("workers")
+        doc["items"]["a"]["worker"] = "live"
+        doc["procs"] = {p.key: {"cpu": p.cpu, "since": T0.timestamp() - 3600}}
+    assert any("pid 80" in line for line in engine.reap(plan, tmp_path, Config(), w, False))
+
+
+def test_reap_does_not_act_when_worker_liveness_is_unreadable(tmp_path):
+    plan = _setup(tmp_path)
+    p = Proc(80, 1, "/elsewhere", 10, 800, "cargo test", "", 60)
+    w = _world(T0, [p], panes=[])
+    w.pane_has_session = lambda pane, sid: None
+    with store.transaction(tmp_path) as doc:
+        doc["workers"]["a"].update(worker="live", claimed_pids=[p.key])
+        doc["items"]["a"]["worker"] = "live"
+    killed = []
+    assert engine.reap(plan, tmp_path, Config(), w, True,
+                       kill=lambda proc: killed.append(proc.pid) or "killed") == []
+    assert killed == []
+
+
 def test_claim_pid_requires_a_readable_existing_process(tmp_path):
     plan = _setup(tmp_path)
     import pytest
