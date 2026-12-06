@@ -16,10 +16,11 @@ Pure apart from `load`, which reads one file.
 from __future__ import annotations
 
 import datetime as dt
+import hashlib
 import math
 import re
 import tomllib
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any, Mapping
 
@@ -123,6 +124,8 @@ class Plan:
     #: A worker waiting, stuck, or quiet at an idle prompt this long wakes the PM with a round:
     #: one line and its pane tail. 0 turns rounds off.
     wait_rounds_minutes: float = 30.0
+    #: Digest of the bytes parsed by load; absent for plans built directly with parse.
+    source_hash: str | None = None
 
     def dependents(self, item_id: str) -> list[str]:
         return [i.id for i in self.items.values() if item_id in i.depends_on]
@@ -414,7 +417,8 @@ def find_cycle(items: Mapping[str, Item]) -> list[str]:
 
 def load(path: Path, name: str | None = None) -> Plan:
     try:
-        text = path.read_text()
+        source = path.read_bytes()
     except FileNotFoundError:
         raise PlanError(f"no plan at {path}.") from None
-    return parse(text, path, name)
+    return replace(parse(source.decode(), path, name),
+                   source_hash=hashlib.sha256(source).hexdigest())

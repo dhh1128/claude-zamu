@@ -101,6 +101,58 @@ def test_without_autolaunch_nothing_is_launched(tmp_path):
     assert t.launched == [] and not [a for a in ran if a[:2] == ["tmux", "new-window"]]
 
 
+def test_oracle_edit_between_watch_passes_uses_the_new_text(tmp_path):
+    d = _setup(tmp_path, autolaunch=False, items=1)
+    path = d / "plan.toml"
+    path.write_text(path.read_text().replace('oracle="manual"', 'oracle="cmd:exit 1"'))
+    c, ran = FakeCoord(), []
+
+    watch.tick(d, config.load(), _world(c, ran), oracles_due=True)
+    assert store.read(d)["items"]["i0"]["oracle"]["ok"] is False
+
+    old_mtime = path.stat().st_mtime_ns
+    path.write_text(path.read_text().replace('oracle="cmd:exit 1"', 'oracle="cmd:exit 0"'))
+    os.utime(path, ns=(old_mtime, old_mtime))
+    watch.tick(d, config.load(), _world(c, ran), oracles_due=True)
+
+    assert store.read(d)["items"]["i0"]["state"] == "done"
+    events = [json.loads(line) for line in (d / "events.jsonl").read_text().splitlines()]
+    completion = [e for e in events if e["what"] == "oracle" and e.get("ok") is True]
+    assert completion[-1]["oracle"] == ["cmd:exit 0"]
+
+
+def test_oracle_edit_during_watch_pass_cannot_complete_from_old_text(tmp_path):
+    d = _setup(tmp_path, autolaunch=False, items=1)
+    path = d / "plan.toml"
+    path.write_text(path.read_text().replace('oracle="manual"', 'oracle="cmd:old"'))
+    c, ran = FakeCoord(), []
+    checked = []
+
+    def base_world():
+        world = _world(c, ran)()
+
+        def oracle_run(argv, cwd, timeout):
+            checked.append(argv[-1])
+            if argv[-1] == "old":
+                path.write_text(path.read_text().replace('oracle="cmd:old"',
+                                                        'oracle="cmd:new"'))
+                return 0, ""
+            return 1, ""
+
+        world.oracle_run = oracle_run
+        return world
+
+    first = watch.tick(d, config.load(), base_world, oracles_due=True)
+    assert first.plan_changed
+    assert store.read(d)["items"].get("i0", {}).get("state") != "done"
+
+    watch.tick(d, config.load(), base_world, oracles_due=True)
+    assert checked == ["old", "new"]
+    assert store.read(d)["items"]["i0"]["oracle"]["ok"] is False
+    assert not any(e.get("ok") is True and e["what"] == "oracle" for e in
+                   (json.loads(line) for line in (d / "events.jsonl").read_text().splitlines()))
+
+
 def test_waiting_report_reaches_pm_once_and_stays_on_board(tmp_path):
     d = _setup(tmp_path, autolaunch=False)
     plan = watch.load(d / "plan.toml", "p")

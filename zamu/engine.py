@@ -407,6 +407,14 @@ def _needs_oracle(it: Item, st: str) -> bool:
     return st not in graph.FINAL and bool(it.oracle) and not oracles.is_manual(it.oracle)
 
 
+def _plan_current(plan: Plan) -> bool | None:
+    """Whether the file still has the bytes this loaded plan parsed; None if unreadable."""
+    try:
+        return hashlib.sha256(plan.path.read_bytes()).hexdigest() == plan.source_hash
+    except OSError:
+        return None
+
+
 @dataclass(frozen=True)
 class ReportRead:
     identity: tuple[int, int] | None
@@ -485,6 +493,8 @@ def pulse(plan: Plan, plan_dir: Path, cfg: Config, world: World,
     otherwise hold every worker's `report` waiting. Their results are then applied in one
     transaction against a fresh read, so a report that landed meanwhile is not overwritten.
     """
+    if plan.source_hash is not None and _plan_current(plan) is not True:
+        return {"changes": [], "rounds": [], "budget_readings": {}, "plan_changed": True}
     now = world.now()
     snap = store.read(plan_dir)
     worktree_proofs = _pending_worktree_proofs(snap, world)
@@ -565,6 +575,10 @@ def pulse(plan: Plan, plan_dir: Path, cfg: Config, world: World,
     changes: list[str] = []
     messages: list[tuple[str, str]] = []
     with store.transaction(plan_dir) as doc:
+        # An oracle can take a minute while a person edits plan.toml. Do not consume file
+        # reports or commit results from the old plan; the next watcher pass loads it again.
+        if plan.source_hash is not None and _plan_current(plan) is not True:
+            return {"changes": [], "rounds": [], "budget_readings": {}, "plan_changed": True}
         _promote_pending_worktrees(doc, worktree_proofs)
         for iid, (worktree, path, start, old_id, old_digest, read, pending) in file_reports.items():
             rec = _rec(doc, iid)
@@ -634,7 +648,8 @@ def pulse(plan: Plan, plan_dir: Path, cfg: Config, world: World,
                 rec["state"] = "done"
                 _clear_flags(rec)
                 changes.append(f"{iid} done: {v.detail}" + _ripple(plan, doc, iid, world))
-                _event(plan_dir, now, iid, "oracle", ok=True, detail=v.detail)
+                _event(plan_dir, now, iid, "oracle", ok=True, detail=v.detail,
+                       oracle=list(plan.items[iid].oracle))
             elif v.ok != prev:
                 _event(plan_dir, now, iid, "oracle", ok=v.ok, detail=v.detail)
 
@@ -2697,6 +2712,7 @@ def _apply_report(plan: Plan, plan_dir: Path, doc: dict[str, Any], iid: str, sta
         _add_evidence(doc, rec, evidence, "worker report", now)
     _event(plan_dir, now, iid, "report", state=state, line=line, outcome=outcome,
            pane=pane, from_pm=bool(pane and doc.get("pm", {}).get("pane") == pane),
+           **({"oracle": list(it.oracle)} if state == "done" and rec.get("state") == "done" else {}),
            **({"evidence": evidence} if evidence else {}))
     return outcome
 
@@ -2785,7 +2801,8 @@ def mark(plan: Plan, plan_dir: Path, world: World, iid: str, state: str, note: s
         rec["note"] = note
         if evidence:
             _add_evidence(doc, rec, evidence, "mark", now)
-        _event(plan_dir, now, iid, "mark", state=state, note=note)
+        _event(plan_dir, now, iid, "mark", state=state, note=note,
+               **({"oracle": list(plan.items[iid].oracle)} if state == "done" else {}))
         ripple = _ripple(plan, doc, iid, world) if state == "done" else ""
     return f"{iid} marked {state}{ripple}"
 
@@ -2827,7 +2844,8 @@ def verify(plan: Plan, plan_dir: Path, world: World, iid: str, ok: str = "",
                 rec.pop(k, None)
             rec["reopened"] = f"{now.date()}: {why}"
             outcome = f"{iid} reopened: {why}"
-        _event(plan_dir, now, iid, "verify", ok=good, detail=ok or why)
+        _event(plan_dir, now, iid, "verify", ok=good, detail=ok or why,
+               **({"oracle": list(it.oracle)} if good else {}))
     return outcome
 
 

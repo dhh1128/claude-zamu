@@ -104,6 +104,7 @@ class Tick:
     rounds: list[str] = field(default_factory=list)
     budget_readings: dict = field(default_factory=dict)
     prelaunch_choices: list[tuple[str, str]] = field(default_factory=list)
+    plan_changed: bool = False
 
     @property
     def news(self) -> bool:
@@ -153,6 +154,9 @@ def tick(plan_dir: Path, cfg: config.Config, base_world: Callable[[], engine.Wor
     w = world_for(store.read(plan_dir), cfg, base_world)
     pulsed = engine.pulse(plan, plan_dir, cfg, w, oracles_due=oracles_due,
                           notify_parks=False, notify_reports=False)
+    if pulsed.get("plan_changed"):
+        t.plan_changed = True
+        return t
     t.changes += pulsed["changes"]
     t.rounds += pulsed.get("rounds", [])
     t.budget_readings = pulsed.get("budget_readings", {})
@@ -357,7 +361,7 @@ def cycle(ref: str | None, cfg: config.Config, base_world: Callable[[], engine.W
     for d in plan_dirs(None):
         try:
             t = tick(d, cfg, base_world, oracles_due, False, launch=False, finish=False)
-            plan = load(d / "plan.toml", name=d.name) if not t.errors else None
+            plan = load(d / "plan.toml", name=d.name) if not t.errors and not t.plan_changed else None
             w = world_for(store.read(d), cfg, base_world) if plan else None
             entries.append((d, plan, w, t))
         except (store.StoreError, TimeoutError, OSError) as e:
@@ -517,6 +521,8 @@ def run(ref: str | None, interval: float, oracle_interval: float, once: bool,
                 last_oracles = time.monotonic()
             news = []
             for t in cycle(ref, cfg, base_world, due, notify=not exit_on_news):
+                if t.plan_changed:
+                    last_oracles = 0.0  # retry the current plan's oracles on the next tick
                 if t.news:
                     log(t.digest())
                     news.append(t.digest())
