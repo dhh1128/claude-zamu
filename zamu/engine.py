@@ -988,6 +988,24 @@ def _base_commits(it: Item, world: World) -> dict[str, dict[str, str]]:
     return out
 
 
+def _worktree_base_commit(it: Item, worktree: str, world: World) -> dict[str, str] | None:
+    """The common ancestor of the checked-out branch and its local origin base."""
+    if not Path(worktree).is_dir():
+        return None
+    if _linked_worktree_branch(it.repo, worktree, world) != f"refs/heads/{it.topic}":
+        return None
+    try:
+        branch = it.base or launch_mod.default_branch(it.repo, world.run)
+        rc, out, _ = world.run(["git", "-C", worktree, "merge-base", "HEAD",
+                                f"refs/remotes/origin/{branch}"])
+    except (launch_mod.LaunchError, OSError, subprocess.TimeoutExpired):
+        return None
+    commit = out.strip()
+    if rc != 0 or not re.fullmatch(r"[0-9a-fA-F]{40,64}", commit):
+        return None
+    return {"branch": branch, "commit": commit}
+
+
 def _ripple(plan: Plan, doc: dict[str, Any], iid: str, world: World) -> str:
     """Name active siblings only where origin's branch tip changed since assignment."""
     mine = set(plan.items[iid].repos)
@@ -1869,7 +1887,12 @@ def commit_launch(plan: Plan, plan_dir: Path, cfg: Config, world: World,
         got = launch_mod.execute(ln, world.run)
         rec = _rec(doc, ln.item)
         if not ln.resume or not rec.get("bases"):
-            rec["bases"] = _base_commits(plan.items[ln.item], world)
+            it = plan.items[ln.item]
+            bases = rec.setdefault("bases", {})
+            if actual := _worktree_base_commit(it, ln.worktree, world):
+                bases[it.repo] = actual
+            for repo, base in _base_commits(it, world).items():
+                bases.setdefault(repo, base)
         rec["engine"] = engine
         rec["tier"] = ln.tier
         rec["model"] = ln.model
@@ -2251,7 +2274,10 @@ def assign(plan: Plan, plan_dir: Path, world: World, iid: str, wid: str, note: s
             w["pending_worktree"] = worktree
         else:
             w.pop("pending_worktree", None)
-        rec["bases"] = bases
+        recorded_bases = rec.setdefault("bases", {})
+        recorded_bases.update(bases)
+        if actual := _worktree_base_commit(it, worktree, world):
+            recorded_bases[it.repo] = actual
         if w.get("ours"):
             rec["ours"] = True
         rec.pop("reopened", None)

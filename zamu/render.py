@@ -150,7 +150,8 @@ def summary(plan: Plan, doc: dict[str, Any], cfg: Config, now: dt.datetime) -> d
     for rk in graph.risks(plan, sts, now.astimezone()):
         what = "overdue" if rk.overdue else f"{graph.duration(rk.over_days)} late"
         chain = "->".join(rk.chain) if len(rk.chain) > 1 else ""
-        attention.append(f"{rk.item}: {what} (due {rk.due}, needs {graph.duration(rk.needs_days)}"
+        needs = f", needs {graph.duration(rk.needs_days)}" if rk.needs_days else ""
+        attention.append(f"{rk.item}: {what} (due {rk.due}{needs}"
                          + (f" via {chain}" if chain else "") + ")")
     for item, dep in graph.inverted_dues(plan):
         attention.append(f"{item}: due before its dependency {dep}")

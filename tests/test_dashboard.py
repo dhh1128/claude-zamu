@@ -133,6 +133,20 @@ def test_dashboard_late_chain_and_landed_today(tmp_path):
     assert "alpha/done" in out and "https://github.com/owner/repo/pull/9" in out
 
 
+def test_dashboard_preserves_subday_overdue_duration(tmp_path):
+    d = config.plans_dir() / "alpha"
+    d.mkdir(parents=True)
+    (d / "plan.toml").write_text('[items.short]\nkind="external"\ntitle="Short"\noracle="manual"\nestimate="4h"\ndue=2026-12-01\n')
+    local = dt.datetime(2026, 12, 2, 0, 1).astimezone()
+    now = local.astimezone(dt.timezone.utc)
+    data = portfolio.snapshot(Config(), World(now=lambda: now, scan=lambda: [],
+                              run=lambda argv: (0, "active", "")), dashboard=True,
+                              claude_projects=tmp_path / "none", codex_sessions=tmp_path / "none")
+    (risk,) = data["dashboard"]["risks"]
+    assert risk["over_days"] < 1
+    assert "5h over" in portfolio.dashboard(data, "alpha")
+
+
 def test_dashboard_marks_unreadable_progress_unknown(tmp_path):
     d = config.plans_dir() / "alpha"
     d.mkdir(parents=True)

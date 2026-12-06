@@ -3,7 +3,8 @@ from __future__ import annotations
 import datetime as dt
 from pathlib import Path
 
-from zamu import graph
+from zamu import graph, render
+from zamu.config import Config
 from zamu.plan import parse
 
 BODY = """
@@ -109,6 +110,14 @@ def test_four_hour_estimate_is_on_time_until_less_than_four_hours_remain():
     assert risk.item == "short"
     assert risk.needs_days == 4 / 24
     assert 0 < risk.over_days < 1 / 24
+
+
+def test_overdue_without_estimate_omits_zero_need():
+    p = parse('''[items.short]\ntitle="Short"\nkind="external"\noracle="manual"\ndue=2026-11-30\n''', Path("/p/plan.toml"))
+    now = dt.datetime(2026, 12, 2, 12, tzinfo=dt.timezone.utc)
+    attention = render.summary(p, _doc(), Config(), now)["attention"]
+    assert any(line.startswith("short: overdue (due 2026-11-30)") for line in attention)
+    assert not any("needs 0m" in line for line in attention)
 
 
 def test_inverted_dues():

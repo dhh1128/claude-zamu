@@ -528,7 +528,7 @@ def snapshot(cfg: Config, world: World, *, claude_projects: Path | None = None,
         risk = graph.risks(plan, sts, local_now)
         if dashboard:
             for r in risk:
-                detail["risks"].append({"id": f"{plan.name}/{r.item}", "over_days": max(r.over_days, (local_now.date() - r.due).days),
+                detail["risks"].append({"id": f"{plan.name}/{r.item}", "over_days": r.over_days,
                                         "due": r.due.isoformat(), "chain": r.chain, "overdue": r.overdue})
             for iid, it in plan.items.items():
                 rec = doc.get("items", {}).get(iid, {})

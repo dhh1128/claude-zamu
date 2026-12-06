@@ -707,6 +707,19 @@ def test_unreadable_origin_does_not_claim_a_siblings_base_moved(w):
     assert "base moved" not in w.zamu("mark", "app-decisions", "done").stdout
 
 
+def test_done_report_detects_siblings_changed_origin_base(w):
+    w.zamu("adopt", "app-decisions", "--session", "s1")
+    w.zamu("adopt", "app-upstream", "--session", "s2")
+    app = w.repos / "app"
+    (app / "landed.txt").write_text("new base\n")
+    git("add", "landed.txt", cwd=app)
+    git("commit", "-q", "-m", "land sibling work", cwd=app)
+    git("push", "-q", "origin", "main", cwd=app)
+    w.signal("decisions")
+    out = w.zamu("report", "app-decisions", "done", "landed").stdout
+    assert f"base moved for app-upstream in {app}" in out
+
+
 def test_the_cap_is_the_machines_and_counts_workers_in_every_plan(w):
     """foreman-imbu's catch: plan B said 0/4 while plan A had 4 live."""
     w.zamu("init", "second")
