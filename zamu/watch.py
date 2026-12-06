@@ -150,10 +150,6 @@ def _notify_plan_change(t: Tick, plan_dir: Path, w: engine.World) -> None:
     ok, why = w.coord.msg(pm["repo"], pm["target"], t.digest())
     if not ok:
         t.errors.append(f"could not message the PM: {why}")
-        return
-    with store.transaction(plan_dir) as doc:
-        if doc.get("watch", {}).get("plan_change_aborts", 0) >= 3:
-            doc["watch"]["plan_change_page_sent"] = True
 
 
 def tick(plan_dir: Path, cfg: config.Config, base_world: Callable[[], engine.World],
@@ -175,7 +171,9 @@ def tick(plan_dir: Path, cfg: config.Config, base_world: Callable[[], engine.Wor
             watch_state = doc.setdefault("watch", {})
             count = watch_state.get("plan_change_aborts", 0) + 1
             watch_state["plan_change_aborts"] = count
-            page = count >= 3 and not watch_state.get("plan_change_page_sent")
+            page = count >= 3 and not watch_state.get("plan_change_page_attempted")
+            if page:
+                watch_state["plan_change_page_attempted"] = True
         log(f"plan {plan.name}: watch pass discarded because plan.toml changed or became unreadable ({count} consecutive)")
         if page:
             t.attention.append(f"plan {plan.name}: plan.toml changed or was unreadable during {count} consecutive watch passes; inspect the file and its editors")
@@ -184,7 +182,7 @@ def tick(plan_dir: Path, cfg: config.Config, base_world: Callable[[], engine.Wor
         return t
     with store.transaction(plan_dir) as doc:
         doc.get("watch", {}).pop("plan_change_aborts", None)
-        doc.get("watch", {}).pop("plan_change_page_sent", None)
+        doc.get("watch", {}).pop("plan_change_page_attempted", None)
     t.changes += pulsed["changes"]
     t.rounds += pulsed.get("rounds", [])
     t.budget_readings = pulsed.get("budget_readings", {})
@@ -375,20 +373,24 @@ def _admit_transition(t: Tick, plan, doc: dict[str, Any], watch_state: dict[str,
 
 
 def cycle(ref: str | None, cfg: config.Config, base_world: Callable[[], engine.World],
-          oracles_due: bool, notify: bool = True) -> list[Tick]:
+          oracles_due: bool, notify: bool = True,
+          force_oracles: set[str] | None = None) -> list[Tick]:
     """Pulse every plan, then allocate this tick's free slots across all ready work."""
+    force_oracles = force_oracles or set()
     if ref:
         ticks = []
         for d in plan_dirs(ref):
             try:
-                ticks.append(tick(d, cfg, base_world, oracles_due, notify))
+                ticks.append(tick(d, cfg, base_world, oracles_due or d.name in force_oracles,
+                                  notify))
             except (store.StoreError, TimeoutError, OSError) as e:
                 ticks.append(Tick(d.name, errors=[str(e)]))
         return ticks
     entries = []
     for d in plan_dirs(None):
         try:
-            t = tick(d, cfg, base_world, oracles_due, False, launch=False, finish=False)
+            t = tick(d, cfg, base_world, oracles_due or d.name in force_oracles, False,
+                     launch=False, finish=False)
             if t.plan_changed and notify:
                 _notify_plan_change(t, d, world_for(store.read(d), cfg, base_world))
             plan = load(d / "plan.toml", name=d.name) if not t.errors and not t.plan_changed else None
@@ -542,6 +544,7 @@ def run(ref: str | None, interval: float, oracle_interval: float, once: bool,
         stop["now"] = True
     signal.signal(signal.SIGTERM, _term)
     last_oracles = 0.0
+    force_oracles: set[str] = set()
     log(f"start: plans={ref or 'all'} interval={interval}s oracles every {oracle_interval}s")
     try:
         while not stop["now"]:
@@ -550,9 +553,10 @@ def run(ref: str | None, interval: float, oracle_interval: float, once: bool,
             if due:
                 last_oracles = time.monotonic()
             news = []
-            for t in cycle(ref, cfg, base_world, due, notify=not exit_on_news):
-                if t.plan_changed:
-                    last_oracles = 0.0  # retry the current plan's oracles on the next tick
+            ticks = cycle(ref, cfg, base_world, due, notify=not exit_on_news,
+                          force_oracles=force_oracles)
+            force_oracles = {t.plan for t in ticks if t.plan_changed}
+            for t in ticks:
                 if t.news:
                     log(t.digest())
                     news.append(t.digest())

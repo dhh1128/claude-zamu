@@ -226,12 +226,44 @@ def test_changed_plan_is_logged_and_pages_after_three_consecutive_aborts(tmp_pat
     assert rearmed.attention and len(c.msgs) == 2
 
 
-def test_run_retries_changed_plan_on_next_oracle_pass_without_launch(tmp_path, monkeypatch):
+def test_changed_plan_alert_is_once_without_a_pm_or_with_failed_delivery(tmp_path, monkeypatch):
+    d = _setup(tmp_path, autolaunch=False, items=1)
+    c, ran = FakeCoord(), []
+    monkeypatch.setattr(watch, "log", lambda line: None)
+    monkeypatch.setattr(engine, "pulse", lambda *a, **kw: {"plan_changed": True})
+
+    ticks = [watch.tick(d, config.load(), _world(c, ran), oracles_due=True)
+             for _ in range(5)]
+    assert [bool(t.attention) for t in ticks] == [False, False, True, False, False]
+    assert not c.msgs
+
+    with store.transaction(d) as doc:
+        doc["watch"].pop("plan_change_aborts")
+        doc["watch"].pop("plan_change_page_attempted")
+    engine.attach(d, engine.World(now=lambda: T0), str(tmp_path), "pm-x")
+
+    class FailingCoord(FakeCoord):
+        def msg(self, repo, target, text):
+            self.msgs.append((repo, target, text))
+            return False, "unreachable"
+
+    failing = FailingCoord()
+    ticks = [watch.tick(d, config.load(), _world(failing, ran), oracles_due=True)
+             for _ in range(5)]
+    assert [bool(t.attention) for t in ticks] == [False, False, True, False, False]
+    assert len(failing.msgs) == 1
+
+
+def test_run_retries_only_changed_plan_on_next_oracle_pass(tmp_path, monkeypatch):
     d = _setup(tmp_path, autolaunch=True, items=1)
     path = d / "plan.toml"
     path.write_text(path.read_text().replace('oracle="manual"', 'oracle="cmd:old"'))
+    other = config.plans_dir() / "q"
+    other.mkdir()
+    (other / "plan.toml").write_text('[items.x]\ntitle="Other"\nkind="external"\n'
+                                      'oracle="cmd:other"\n')
     c, ran = FakeCoord(), []
-    checked, due_values, first_ticks, out = [], [], [], []
+    checked, due_values, forced, first_ticks, out = [], [], [], [], []
 
     def base_world():
         world = _world(c, ran)()
@@ -241,26 +273,28 @@ def test_run_retries_changed_plan_on_next_oracle_pass_without_launch(tmp_path, m
             if argv[-1] == "old":
                 path.write_text(path.read_text().replace('oracle="cmd:old"',
                                                         'oracle="cmd:new"'))
-            return 0, ""
+            return (1 if argv[-1] == "other" else 0), ""
 
         world.oracle_run = oracle_run
         return world
 
     actual_cycle = watch.cycle
 
-    def observed_cycle(ref, cfg, base, due, notify=True):
+    def observed_cycle(ref, cfg, base, due, notify=True, force_oracles=None):
         due_values.append(due)
+        forced.append(set(force_oracles or ()))
         assert len(due_values) <= 2
-        ticks = actual_cycle(ref, cfg, base, due, notify)
+        ticks = actual_cycle(ref, cfg, base, due, notify, force_oracles=force_oracles)
         if len(due_values) == 1:
             first_ticks.extend(ticks)
         return ticks
 
     monkeypatch.setattr(watch, "cycle", observed_cycle)
     assert watch.run(None, 0, 300, False, True, base_world, out.append) == 0
-    assert due_values == [True, True]
+    assert due_values == [True, False]
+    assert forced == [set(), {"p"}]
     assert first_ticks[0].plan_changed and not first_ticks[0].launched
-    assert checked == ["old", "new"]
+    assert checked == ["old", "other", "new"]
     assert store.read(d)["items"]["i0"]["state"] == "done"
     assert not any(argv[:2] == ["tmux", "new-window"] for argv in ran)
     assert "i0 done" in out[0]
