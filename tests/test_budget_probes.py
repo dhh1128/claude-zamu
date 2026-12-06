@@ -1,5 +1,7 @@
 import datetime as dt
 import json
+import subprocess
+from pathlib import Path
 
 import pytest
 
@@ -7,6 +9,39 @@ from zamu import budget_probes as probes
 
 
 NOW = dt.datetime(2026, 10, 14, 12, tzinfo=dt.timezone.utc)
+CAPTURES = Path(__file__).parent / 'data_budget'
+
+
+def captured(name):
+    return json.loads((CAPTURES / name).read_text())
+
+
+def test_default_claude_probe_uses_budget_meter_admission(capsys, monkeypatch):
+    check = captured('check-all.json')
+    admit = captured('admit-all.json')
+    assert check['accounts'] and admit['accounts']
+    assert {a['account'] for a in check['accounts']} == {a['account'] for a in admit['accounts']}
+    calls = []
+
+    def run(argv, **kwargs):
+        calls.append(argv)
+        return subprocess.CompletedProcess(argv, 0, json.dumps(admit), '')
+
+    monkeypatch.setattr(probes.subprocess, 'run', run)
+    assert probes.main(['claude']) == 0
+    assert calls == [['budget', 'admit', '--json', '--all']]
+    assert json.loads(capsys.readouterr().out) == admit
+
+
+def test_default_claude_probe_preserves_unknown_meter_verdict(capsys, monkeypatch):
+    check = captured('check-tessera.json')
+    assert check['seven_day']['last_reading_age_s'] >= 0
+    admit = captured('admit-all.json')
+    admit.update(admit=None, reason='claude-tessera: no current weekly reading (budget-statusline has not logged one)')
+    monkeypatch.setattr(probes.subprocess, 'run', lambda argv, **kwargs:
+                        subprocess.CompletedProcess(argv, 2, json.dumps(admit), ''))
+    assert probes.main(['claude']) == 2
+    assert json.loads(capsys.readouterr().out)['reason'] == admit['reason']
 
 
 def rollout(root, limits):

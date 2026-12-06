@@ -213,6 +213,25 @@ def claude(projects: Path, threshold: float, allowance: float | None, now: dt.da
                    "figure": figure})
 
 
+def claude_meter() -> tuple[int, dict]:
+    """Ask devenv's budget for the machine-wide background-worker verdict."""
+    command = ["budget", "admit", "--json", "--all"]
+    try:
+        process = subprocess.run(command, capture_output=True, text=True, timeout=30)
+    except (OSError, subprocess.TimeoutExpired) as e:
+        return 2, {"reason": f"Claude budget meter unavailable: {e}"}
+    try:
+        data = json.loads(process.stdout)
+        if not isinstance(data, dict):
+            raise ValueError("stdout is not a JSON object")
+    except (ValueError, TypeError) as e:
+        return 2, {"reason": f"Claude budget meter unreadable: {e}"}
+    if process.returncode not in (0, 75, 2):
+        return 2, {"reason": data.get("reason") or process.stderr.strip() or
+                   f"Claude budget meter exited {process.returncode}"}
+    return process.returncode, data
+
+
 def main(argv=None) -> int:
     parser = argparse.ArgumentParser(prog="budget")
     sub = parser.add_subparsers(dest="engine", required=True)
@@ -223,7 +242,7 @@ def main(argv=None) -> int:
     op.add_argument("--min-usd", type=float, default=5)
     cl = sub.add_parser("claude")
     cl.add_argument("--projects", type=Path)
-    cl.add_argument("--max-pct", type=float, default=85)
+    cl.add_argument("--max-pct", type=float)
     cl.add_argument("--allowance", type=float)
     cl.add_argument("--reset", default="")
     cl.add_argument("action", nargs="?", choices=("calibrate",))
@@ -234,6 +253,9 @@ def main(argv=None) -> int:
         rc, data = codex(args.sessions.expanduser(), args.max_pct, now)
     elif args.engine == "openrouter":
         rc, data = openrouter(args.min_usd)
+    elif (args.projects is None and args.max_pct is None and args.allowance is None
+          and not args.reset and args.action is None):
+        rc, data = claude_meter()
     else:
         path = Path("~/.config/budget/claude.toml").expanduser()
         try:
@@ -274,11 +296,13 @@ def main(argv=None) -> int:
                 try:
                     with store.locked(path.parent):
                         store._write_atomic(path, "\n".join(lines) + "\n")
-                    rc, data = claude(projects, args.max_pct, allowance, now, reset, factors)
+                    rc, data = claude(projects, 85 if args.max_pct is None else args.max_pct,
+                                      allowance, now, reset, factors)
                 except (OSError, TimeoutError) as e:
                     rc, data = result(None, f"could not save Claude calibration: {e}")
         else:
-            rc, data = claude(projects, args.max_pct, allowance, now, reset, factors)
+            rc, data = claude(projects, 85 if args.max_pct is None else args.max_pct,
+                              allowance, now, reset, factors)
     print(json.dumps(data))
     return rc
 

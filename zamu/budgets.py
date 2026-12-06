@@ -82,6 +82,7 @@ def refresh(cfg, now: dt.datetime, runner, *, force: bool = False,
                 at = dt.datetime.fromisoformat(old.get("at", ""))
                 reset = old.get('data', {}).get('resets_at')
                 reset_at = dt.datetime.fromisoformat(reset.replace('Z', '+00:00')) if reset else None
+                fresh = fresh and old.get('verdict') in ('admit', 'not-now')
                 fresh = fresh and now - at < dt.timedelta(minutes=cfg.budget_refresh_minutes)
                 fresh = fresh and (reset_at is None or now < reset_at)
             except (ValueError, TypeError, AttributeError):

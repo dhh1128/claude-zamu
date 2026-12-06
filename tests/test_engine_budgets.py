@@ -2,6 +2,7 @@
 
 import datetime as dt
 import json
+from pathlib import Path
 
 import pytest
 
@@ -12,6 +13,7 @@ from zamu.plan import parse
 
 
 NOW = dt.datetime(2026, 10, 14, 12, tzinfo=dt.timezone.utc)
+CAPTURES = Path(__file__).parent / 'data_budget'
 
 
 def setup(tmp_path):
@@ -298,6 +300,32 @@ def test_shared_account_command_is_probed_once_and_cached(tmp_path):
     assert readings['codex'] == readings['codex_fast']
     budgets.refresh(cfg, NOW + dt.timedelta(minutes=1), run)
     assert calls == [['probe']]
+
+
+def test_unknown_admit_reading_is_reprobed_when_budget_check_has_fresh_meter(tmp_path):
+    check = json.loads((CAPTURES / 'check-tessera.json').read_text())
+    admit = json.loads((CAPTURES / 'admit-all.json').read_text())
+    assert check['level'] == 'normal' and check['seven_day']['last_reading_age_s'] >= 0
+    unknown = {'admit': None, 'reason': 'claude-tessera: no current weekly reading (budget-statusline has not logged one)'}
+    answers = [(2, json.dumps(unknown), ''), (0, json.dumps(admit), '')]
+    cfg = Config(budgets={'claude': ('budget', 'admit', '--json', '--all')})
+    first = budgets.refresh(cfg, NOW, lambda argv: answers.pop(0))
+    assert first['claude']['verdict'] == 'unknown'
+    second = budgets.refresh(cfg, NOW + dt.timedelta(seconds=1), lambda argv: answers.pop(0))
+    assert second['claude']['verdict'] == 'admit'
+    assert second['claude']['data'] == admit
+    assert answers == []
+
+
+def test_board_shows_admit_reason_and_account_spare_when_figure_absent(tmp_path, monkeypatch):
+    admit = json.loads((CAPTURES / 'admit-all.json').read_text())
+    cfg = Config(budgets={'claude': ('budget', 'admit', '--json', '--all')})
+    plan = parse('[items.a]\ntitle="A"\nkind="build"\nrepo="/r"\noracle="manual"\n', tmp_path / 'plan.toml')
+    monkeypatch.setattr(budgets, 'read', lambda: {'claude': {'verdict': 'admit', 'data': admit}})
+    board = render.board(plan, store.read(tmp_path), cfg, NOW)
+    assert 'claude-tessera: weekly' in board
+    assert 'spare at reset' in board
+    assert 'no reading yet' not in board
 
 
 def test_budget_config_reads_probe_command(tmp_path):

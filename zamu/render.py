@@ -41,7 +41,19 @@ def admit_line(plan: Plan, doc: dict[str, Any], now: dt.datetime) -> str:
 
 
 def budget_unknown_line(name: str, reading: dict) -> str:
-    return f"{name} budget unknown: {_short(reading.get('why', 'could not look'), 80)}"
+    data = reading.get('data') or {}
+    return f"{name} budget unknown: {_short(data.get('reason') or reading.get('why', 'could not look'), 80)}"
+
+
+def _budget_detail(reading: dict) -> str:
+    data = reading.get('data') or {}
+    detail = data.get('figure') or data.get('reason') or reading.get('why') or 'no reading yet'
+    accounts = data.get('accounts') or []
+    spares = [f"{a['account']} {a['spare_at_reset']:g}" for a in accounts
+              if isinstance(a, dict) and isinstance(a.get('account'), str)
+              and isinstance(a.get('spare_at_reset'), (int, float))
+              and not isinstance(a['spare_at_reset'], bool)]
+    return _short(detail, 70) + (f"; spare at reset: {', '.join(spares)}" if spares else '')
 
 
 def summary(plan: Plan, doc: dict[str, Any], cfg: Config, now: dt.datetime) -> dict[str, Any]:
@@ -261,9 +273,8 @@ def board(plan: Plan, doc: dict[str, Any], cfg: Config, now: dt.datetime) -> str
         parts = []
         for name in cfg.budgets:
             r = s['budgets'].get(name, {})
-            detail = r.get('data', {}).get('figure') or r.get('why') or 'no reading yet'
             suffix = f" — {r['verdict']}" if r.get('verdict') in ('not-now', 'unknown') else ''
-            parts.append(f"{name} {_short(detail, 70)}{suffix}")
+            parts.append(f"{name} {_budget_detail(r)}{suffix}")
         out.append('budgets: ' + ' · '.join(parts))
     if s["admit"]:
         out.append(f"admit: {s['admit']}")
