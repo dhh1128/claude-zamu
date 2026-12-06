@@ -2627,6 +2627,7 @@ def doorbell_pass(plan: Plan, plan_dir: Path, world: World) -> None:
 
     A reservation is durable before any keystroke. An uncertain send is never typed again;
     only the exact constant already in Codex's composer can receive one more Enter.
+    A ten-per-hour safety ceiling on new rings raises attention rather than silently queueing.
     """
     unread = getattr(world.coord, "unread_ids", None)
     if unread is None:
@@ -2772,9 +2773,16 @@ def doorbell_pass(plan: Plan, plan_dir: Path, world: World) -> None:
                 live["submit_retried"] = _iso(now)
                 live["batch_ids"] = sorted(ids)
             else:
+                attempts = [_parse(t) for t in live.get("attempts", [])]
+                attempts = [t for t in attempts if t and now - t < dt.timedelta(hours=1)]
+                live["attempts"] = [_iso(t) for t in attempts]
+                if len(attempts) >= 10:
+                    live["attention"] = (f"doorbell for {wid}: safety ceiling of 10 rings in one hour "
+                                         f"reached for pane {pane}; unread mail remains queued")
+                    continue
+                live["attempts"].append(_iso(now))
                 live["state"] = "unconfirmed"
                 live["batch_ids"] = sorted(ids)
-            live.pop("attempts", None)  # old capped ledgers do not defer a new tell
             live["enter_sent"] = False
             live.pop("attention", None)
         ok = True

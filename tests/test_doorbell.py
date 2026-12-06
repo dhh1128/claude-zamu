@@ -12,6 +12,8 @@ from zamu.plan import parse
 NOW = dt.datetime(2026, 12, 6, 12, tzinfo=dt.timezone.utc)
 FIXTURE = Path(__file__).parent / "fixtures" / "codex_doorbell_pending.txt"
 IDLE_FIXTURE = Path(__file__).parent / "fixtures" / "codex_idle_pane.txt"
+WORKING_FIXTURE = Path(__file__).parent / "fixtures" / "codex_working_pane.txt"
+WAITING_FIXTURE = Path(__file__).parent / "fixtures" / "codex_waiting_terminal_pane.txt"
 
 
 class Coord:
@@ -21,6 +23,9 @@ class Coord:
 
     def board(self, repo):
         return [{"session_id": "sid", "pane": "%9", "engine": "codex"}]
+
+    def live_sessions(self, repo):
+        return {"sid"}
 
     def msg(self, repo, target, text, worker=False, no_ring=False):
         self.sent.append((text, worker, no_ring))
@@ -63,6 +68,21 @@ def test_real_idle_codex_pane_has_an_empty_composer():
 def test_codex_working_indicator_makes_empty_composer_busy():
     assert doorbell.composer("• Working (2m 11s • esc to interrupt)\n"
                              "› Ask Codex to do anything\n") == "working"
+    assert doorbell.composer(WORKING_FIXTURE.read_text()) == "working"
+    assert doorbell.composer(WAITING_FIXTURE.read_text()) == "working"
+    assert doorbell.composer("• Working (2m 11s • esc to interrupt)\n"
+                             "  ⠋ generating\n"
+                             "› Ask Codex to do anything\n") == "working"
+    assert doorbell.composer("• Waiting for background terminal (2m • esc to interrupt)\n"
+                             "  └ task details\n"
+                             "› Ask Codex to do anything\n") == "working"
+    assert doorbell.composer("⠋ generating\n› Ask Codex to do anything\n") == "working"
+    assert doorbell.composer("• Ran task\n  └ ⠋ generating\n"
+                             "› Ask Codex to do anything\n") == "working"
+    assert doorbell.composer("• New status\n› Ask Codex to do anything\n") == "working"
+    assert doorbell.composer((Path(__file__).parent / "fixtures" /
+                             "codex_wrapped_run_pane.txt").read_text()) == "empty"
+    assert doorbell.composer("›\n") is None
 
 
 def test_claude_prompt_requires_visible_idle_composer():
@@ -176,6 +196,44 @@ def test_idle_tell_rings_even_after_three_recent_ring_attempts(tmp_path):
         doc["workers"]["w"]["doorbell"] = {"attempts": [(NOW - dt.timedelta(minutes=30)).isoformat()] * 3}
     assert engine.tell(plan, d, w, "a", "need review").endswith("doorbell sent, verifying")
     assert sent == [("%9", " >>> session-coord inbox"), ("%9", None)]
+    assert len(store.read(d)["workers"]["w"]["doorbell"]["attempts"]) == 4
+
+
+def test_safety_ceiling_raises_attention_for_a_new_batch(tmp_path):
+    plan, d = setup(tmp_path)
+    coord = Coord()
+    w, sent = world(coord)
+    with store.transaction(d) as doc:
+        doc["workers"]["w"]["doorbell"] = {
+            "attempts": [(NOW - dt.timedelta(minutes=30)).isoformat()] * 10}
+    assert engine.tell(plan, d, w, "a", "need review").endswith("doorbell needs attention")
+    assert sent == []
+    bell = store.read(d)["workers"]["w"]["doorbell"]
+    assert bell["state"] == "queued"
+    assert "10 rings" in bell["attention"] and "%9" in bell["attention"]
+    w.now = lambda: NOW + dt.timedelta(minutes=31)
+    engine.doorbell_pass(plan, d, w)
+    assert sent == [("%9", " >>> session-coord inbox"), ("%9", None)]
+    assert "attention" not in store.read(d)["workers"]["w"]["doorbell"]
+
+
+def test_pulse_rings_deferred_mail_before_parking(tmp_path, monkeypatch):
+    plan, d = setup(tmp_path)
+    coord = Coord()
+    w, sent = world(coord, capture="• Working (2m • esc to interrupt)\n"
+                                   "  ⠋ generating\n› Ask Codex to do anything\n")
+    assert engine.tell(plan, d, w, "a", "need review").endswith("doorbell pending")
+    w.pane_capture = lambda p: IDLE_FIXTURE.read_text()
+    parked_after_ring = []
+
+    def park_due(*args, **kwargs):
+        parked_after_ring.append(list(sent))
+        return []
+
+    monkeypatch.setattr(engine, "park_due", park_due)
+    engine.pulse(plan, d, Config(), w, oracles_due=False)
+    assert sent == [("%9", " >>> session-coord inbox"), ("%9", None)]
+    assert parked_after_ring == [list(sent)]
 
 
 def test_working_tell_rings_on_first_idle_watch_pass(tmp_path):

@@ -7,14 +7,27 @@ import re
 DOORBELL = " >>> session-coord inbox"
 ANSI = re.compile(r"\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\))")
 CODEX_BUSY = re.compile(r"^•\s+(?:Working|Waiting for background terminal)\b")
+CODEX_OUTPUT = re.compile(r"^•\s+(?:Ran|Exited|Worked for)\b")
+SPINNER = re.compile(r"[\u2800-\u28ff◐◑◒◓⟳]")
 
 
 def _working_before(lines: list[str], prompt: int) -> bool:
-    """The active status sits just above the bottom composer, sometimes above a tip."""
-    for line in reversed(lines[:prompt]):
-        if not line or line.startswith(("└", "↳", "Tip:")):
+    """Accept only a known idle tail; unknown status details defer the ring."""
+    for raw in reversed(lines[:prompt]):
+        line = raw.strip()
+        if not line:
             continue
-        return bool(CODEX_BUSY.match(line))
+        if CODEX_BUSY.match(line) or SPINNER.search(line) or "esc to interrupt" in line:
+            return True
+        if line.startswith(("└", "↳", "Tip:")):
+            continue
+        if CODEX_OUTPUT.match(line) or line.startswith("Worked for "):
+            return False
+        if line.startswith((">_ OpenAI Codex", "~/")):
+            return False  # startup chrome, before any work has appeared
+        if raw.startswith(("  ", "\t")):
+            continue  # wrapped output or status detail; find its bullet above
+        return True
     return False
 
 
@@ -22,9 +35,9 @@ def composer(capture: str | None) -> str | None:
     """Return exact, empty, other, working, or None when no usable composer is visible."""
     if capture is None:
         return None
-    lines = [ANSI.sub("", line).strip() for line in capture.splitlines()]
+    lines = [ANSI.sub("", line).rstrip() for line in capture.splitlines()]
     for i in range(len(lines) - 1, -1, -1):
-        line = lines[i]
+        line = lines[i].strip()
         if not line.startswith("›"):
             continue
         if _working_before(lines, i):
@@ -32,8 +45,10 @@ def composer(capture: str | None) -> str | None:
         value = line[1:].strip()
         if value == DOORBELL.strip():
             return "exact"
-        if not value or value.startswith("Ask Codex to do anything"):
+        if value == "Ask Codex to do anything":
             return "empty"
+        if not value:
+            return None
         return "other"
     return None
 
