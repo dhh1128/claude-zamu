@@ -89,8 +89,9 @@ def test_trust_dialog_is_attention_on_first_pulse_and_clears_when_it_goes(tmp_pa
     assert not any("pane quiet" in line for line in att)
 
     engine.pulse(plan, tmp_path, Config(), _world(T0, [], activity, capture=None))
-    assert "a: trust dialog in pane %5; Claude Code is waiting for folder trust" in \
-        render.summary(plan, store.read(tmp_path), Config(), T0)["attention"]
+    att = render.summary(plan, store.read(tmp_path), Config(), T0)["attention"]
+    assert not any("trust dialog" in line for line in att)
+    assert not any("pane quiet" in line for line in att)
 
     engine.pulse(plan, tmp_path, Config(), _world(T0, [], activity, capture="❯ Ready\n"))
     assert not any("trust dialog" in line for line in
@@ -105,7 +106,7 @@ def test_trust_dialog_is_attention_on_first_pulse_and_clears_when_it_goes(tmp_pa
     for _ in range(3):
         engine.pulse(plan, tmp_path, Config(), _world(T0, [], old_activity, capture=None))
         att = render.summary(plan, store.read(tmp_path), Config(), T0)["attention"]
-        assert any("trust dialog in pane %5" in line for line in att)
+        assert not any("trust dialog" in line for line in att)
         assert any("pane quiet 50m" in line for line in att)
 
 

@@ -128,7 +128,8 @@ def summary(plan: Plan, doc: dict[str, Any], cfg: Config, now: dt.datetime) -> d
             attention.append(f"{iid}: idle but cannot park: {_short(r['park_refusal'])}")
     for iid in plan.items:
         r = recs.get(iid, {})
-        if (sts[iid] == "running" and r.get("trust_dialog") and r.get("pane")
+        if (sts[iid] == "running" and r.get("trust_dialog")
+                and not r.get("trust_dialog_unreadable") and r.get("pane")
                 and r.get("worker") != "dead"):
             attention.append(f"{iid}: trust dialog in pane {r['pane']}; "
                              "Claude Code is waiting for folder trust")
