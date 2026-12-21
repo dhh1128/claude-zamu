@@ -127,7 +127,7 @@ def test_mixed_wait_tracks_open_subset_and_reports_already_closed_ask(tmp_path):
                   'Q-AAAA answered; still need Q-BBBB from Daniel')
     target = store.read(tmp_path)['items']['work']['wait_target']
     assert target['kind'] == 'ask' and target['value'] == 'Q-BBBB'
-    assert target['changed'] and 'Q-AAAA' in target['change_line']
+    assert not target.get('changed') and 'Q-AAAA' in target['change_line']
     assert engine.wait_rounds(plan, tmp_path, world(tmp_path, asks, 31)) == []
     asks.opened = set()
     result = engine.pulse(plan, tmp_path, Config(escalate='none'),
@@ -157,6 +157,21 @@ def test_retired_worker_waiting_on_open_ask_has_no_worker_gone_attention(tmp_pat
     doc = store.read(tmp_path)
     assert doc['items']['work']['worker'] == 'live'
     assert not any('worker gone' in a for a in render.summary(plan, doc, Config(), NOW)['attention'])
+
+
+def test_aged_retired_named_wait_has_only_informational_wait_line(tmp_path):
+    plan = setup(tmp_path)
+    with store.transaction(tmp_path) as doc:
+        doc.setdefault('workers', {})['work'] = {'worker': 'retired', 'items': ['work']}
+        doc['items']['work'].update(wid='work', worker='dead', pane='%1',
+                                   last_report=engine._iso(NOW - dt.timedelta(hours=10)),
+                                   waiting='Daniel owes A-H656',
+                                   wait_target={'kind': 'ask', 'value': 'A-H656',
+                                                'observed_open': True},
+                                   retired_wait={'line': 'Daniel owes A-H656',
+                                                 'asks': ['A-H656']})
+    attention = render.summary(plan, store.read(tmp_path), Config(), NOW)['attention']
+    assert attention == ['work: waiting on ask A-H656, "Daniel owes A-H656"']
 
 
 def test_crashed_worker_on_open_ask_still_pages(tmp_path):
@@ -318,6 +333,59 @@ def test_retire_named_ask_wait_keeps_tree_and_releases_slot(tmp_path):
     doc = store.read(tmp_path)
     assert 'retired_wait' not in doc['items']['a']
     assert any('worker gone' in a for a in render.summary(plan, doc, Config(), NOW)['attention'])
+
+
+def test_mixed_wait_can_retire_while_open_subset_remains(tmp_path):
+    plan, _repo, tree = setup_worker(tmp_path)
+    with store.transaction(tmp_path) as doc:
+        doc['items']['a']['state'] = 'running'
+    asks = Asks({'Q-BBBB'})
+    w = engine.World(now=lambda: NOW, coord=asks, scan=lambda: [],
+                     pane_exists=lambda pane: False, pane_has_session=lambda pane, sid: False)
+    engine.report(plan, tmp_path, w, 'a', 'waiting',
+                  'Q-AAAA answered; still need Q-BBBB from Daniel')
+    assert 'retired' in engine.worker_retire(plan, tmp_path, w, 'cx', keep_worktree=True)
+    doc = store.read(tmp_path)
+    assert tree.exists() and doc['items']['a']['worker'] == 'dead'
+    assert engine.retired_named_wait(doc, doc['items']['a'])
+
+
+def test_pulse_reads_each_repo_ask_queue_once(tmp_path):
+    plan = parse(f'[items.prior]\ntitle="Prior"\nkind="build"\nrepo="{tmp_path}"\n'
+                 f'oracle="manual"\n[items.report]\ntitle="Report"\nkind="build"\n'
+                 f'repo="{tmp_path}"\noracle="manual"\n'
+                 f'[items.probe]\ntitle="Probe"\nkind="build"\nrepo="{tmp_path}"\n'
+                 'oracle="manual"\n', tmp_path / 'plan.toml')
+    tree = tmp_path / 'worker-tree'
+    reports = tree / '.zamu' / 'reports'
+    reports.parent.mkdir(parents=True)
+    reports.write_text(f'{engine._iso(NOW)} waiting Daniel owes Q-WVK5\n')
+    with store.transaction(tmp_path) as doc:
+        doc['items']['prior'] = {'state': 'running', 'waiting': 'Daniel owes Q-WVK5',
+                                 'last_report': engine._iso(NOW)}
+        doc['items']['report'] = {'state': 'running', 'worktree': str(tree),
+                                  'last_report': engine._iso(NOW)}
+        doc['items']['probe'] = {'state': 'running', 'waiting': 'Daniel owes Q-WVK5',
+                                 'wait_target': {'kind': 'ask', 'value': 'Q-WVK5',
+                                                 'observed_open': True},
+                                 'last_report': engine._iso(NOW)}
+
+    class CountingAsks(Asks):
+        def __init__(self):
+            super().__init__({'Q-WVK5'})
+            self.calls = 0
+
+        def open_asks(self, repo):
+            self.calls += 1
+            return super().open_asks(repo)
+
+    asks = CountingAsks()
+    engine.pulse(plan, tmp_path, Config(escalate='none'), world(tmp_path, asks, 1),
+                 oracles_due=False)
+    assert asks.calls == 1
+    doc = store.read(tmp_path)
+    assert doc['items']['prior']['wait_target']['value'] == 'Q-WVK5'
+    assert doc['items']['report']['wait_target']['value'] == 'Q-WVK5'
 
 
 def test_unreadable_trust_prompt_does_not_ring_again_as_pane_quiet(tmp_path):

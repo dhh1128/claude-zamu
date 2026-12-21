@@ -234,12 +234,18 @@ def retired_named_wait(doc: dict[str, Any], rec: dict[str, Any]) -> bool:
                 and not target.get("changed"))
 
 
-def _inferred_ask_target(line: str, repo: str, world: World) -> dict[str, Any] | None:
+def _inferred_ask_target(line: str, repo: str, world: World,
+                         ask_queues: dict[str, set[str] | None] | None = None) -> dict[str, Any] | None:
     """Track the open named asks; note any that were already closed at observation."""
     named = list(dict.fromkeys(ASK_IDS.findall(line)))
     if not named or not repo:
         return None
-    opened = world.coord.open_asks(repo)
+    if ask_queues is None:
+        opened = world.coord.open_asks(repo)
+    else:
+        if repo not in ask_queues:
+            ask_queues[repo] = world.coord.open_asks(repo)
+        opened = ask_queues[repo]
     if opened is None:
         return None
     live = [ident for ident in named if ident in opened]
@@ -251,7 +257,6 @@ def _inferred_ask_target(line: str, repo: str, world: World) -> dict[str, Any] |
     closed = [ident for ident in named if ident not in opened]
     if closed:
         target["initial_closed"] = closed
-        target["changed_at"] = _iso(world.now())
     return target
 
 
@@ -260,7 +265,6 @@ def _initial_ask_change(iid: str, target: dict[str, Any] | None) -> None:
         return
     closed = target.pop("initial_closed", [])
     if closed:
-        target["changed"] = True
         target["change_line"] = (f"{iid}: ask{'s' if len(closed) > 1 else ''} "
                                  f"{', '.join(closed)} already closed when it reported waiting; "
                                  "other named asks remain open")
@@ -574,12 +578,13 @@ def pulse(plan: Plan, plan_dir: Path, cfg: Config, world: World,
     snap = store.read(plan_dir)
     worktree_proofs = _pending_worktree_proofs(snap, world)
     sts = graph.states(plan, snap)
+    ask_queues: dict[str, set[str] | None] = {}
     prior_wait_targets = {}
     for iid, it in plan.items.items():
         rec = snap["items"].get(iid, {})
         if sts[iid] not in graph.ACTIVE + graph.PARKED or not rec.get("waiting") or rec.get("wait_target"):
             continue
-        target = _inferred_ask_target(rec["waiting"], it.repo, world)
+        target = _inferred_ask_target(rec["waiting"], it.repo, world, ask_queues)
         if target:
             prior_wait_targets[iid] = (rec["waiting"], rec.get("last_report"), target)
     admit_reading = (plan_admit(plan, plan_dir, world)
@@ -607,7 +612,7 @@ def pulse(plan: Plan, plan_dir: Path, cfg: Config, world: World,
             if parsed and parsed[1] == "done" and it.oracle and not oracles.is_manual(it.oracle):
                 cwd = it.repo if it.repo and Path(it.repo).is_dir() else str(plan_dir)
                 verdict = oracles.check(it.oracle, cwd, world.oracle_run)
-            target = (_inferred_ask_target(parsed[2], it.repo, world)
+            target = (_inferred_ask_target(parsed[2], it.repo, world, ask_queues)
                       if parsed and parsed[1] == "waiting" else None)
             pending.append((end, raw, parsed, verdict, target))
         file_reports[iid] = rec["worktree"], path_str, offset, old_id, old_digest, read, pending
@@ -656,7 +661,6 @@ def pulse(plan: Plan, plan_dir: Path, cfg: Config, world: World,
             grace=dt.timedelta(minutes=cfg.launch_grace_minutes))
 
     target_probes: dict[str, tuple[dict[str, Any], Any]] = {}
-    ask_queues: dict[str, set[str] | None] = {}
     for iid, it in plan.items.items():
         target = snap["items"].get(iid, {}).get("wait_target")
         if (sts[iid] not in graph.ACTIVE + graph.PARKED or not target or
@@ -868,7 +872,7 @@ def pulse(plan: Plan, plan_dir: Path, cfg: Config, world: World,
         for change in parked:
             _message_pm(pm, world, plan.name, change, change.partition(": ")[2])
     changes += parked
-    return {"changes": changes, "rounds": wait_rounds(plan, plan_dir, world),
+    return {"changes": changes, "rounds": wait_rounds(plan, plan_dir, world, ask_queues),
             "budget_readings": budget_readings, "admit_reading": admit_reading}
 
 
@@ -942,7 +946,8 @@ def waits(plan: Plan, doc: dict[str, Any], now: dt.datetime) -> list[dict[str, A
     return out
 
 
-def wait_rounds(plan: Plan, plan_dir: Path, world: World) -> list[str]:
+def wait_rounds(plan: Plan, plan_dir: Path, world: World,
+                ask_queues: dict[str, set[str] | None] | None = None) -> list[str]:
     """Wake the PM about each worker that has waited `wait_rounds_minutes`, once per round.
 
     A round is one line per worker -- item, state, minutes waited, the line it is waiting on --
@@ -956,7 +961,8 @@ def wait_rounds(plan: Plan, plan_dir: Path, world: World) -> list[str]:
     now = world.now()
     snap = store.read(plan_dir)
     due: dict[str, dict[str, Any]] = {}
-    ask_queues: dict[str, set[str] | None] = {}
+    if ask_queues is None:
+        ask_queues = {}
     for w in waits(plan, snap, now) if threshold > 0 else ():
         if w["on_pm"]:
             continue  # queued by the PM itself: a round would only remind it of its own queue

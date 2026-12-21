@@ -190,6 +190,8 @@ def summary(plan: Plan, doc: dict[str, Any], cfg: Config, now: dt.datetime) -> d
         attention.append(f"budget escalation failed: {_short(episode['error'], 80)}")
     for iid in engine.stalled(plan, doc, cfg, now):
         rec = recs[iid]
+        if engine.retired_named_wait(doc, rec):
+            continue
         trust = rec.get("trust_dialog") and not rec.get("trust_dialog_unreadable") and rec.get("pane")
         quiet = (rec.get("pane") and rec.get("worker") != "dead" and
                  not rec.get("pane_shells_running") and rec.get("pane_activity") is not None and
