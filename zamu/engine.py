@@ -1931,6 +1931,10 @@ def prepare(plan: Plan, plan_dir: Path, cfg: Config, world: World, ids: list[str
         spec = (ModelSpec(rec.get("model", ""), rec.get("reasoning_effort", ""))
                 if relaunch or parked else
                 cfg.model_for(selected, it.tier, it.model))
+        account = (rec.get("claude_config_dir") if relaunch or parked else "") or _worker_config_dir(
+            plan, doc, it, wt)
+        if account is None:
+            raise EngineError(f"could not read {wt}'s Claude account marker")
         out.append(launch_mod.plan_launch(
             plan, it, tmux_session=cfg.tmux_session or world.tmux_session(),
             claude=cfg.engines[selected], engine=selected,
@@ -1939,8 +1943,7 @@ def prepare(plan: Plan, plan_dir: Path, cfg: Config, world: World, ids: list[str
             session=session, worktree=kept, changed=changed, parked=parked,
             model=spec.model, reasoning_effort=spec.reasoning_effort,
             tier=rec.get("tier", "") if relaunch or parked else it.tier,
-            config_dir=(rec.get("claude_config_dir") if relaunch or parked else "") or
-            _worker_config_dir(plan, doc, it, wt)))
+            config_dir=account))
     return out
 
 
@@ -3172,7 +3175,7 @@ def attach(plan_dir: Path, world: World, repo: str, target: str, pane: str = "",
     return f"worker reports will message {target} in {repo}"
 
 
-def _worker_config_dir(plan: Plan, doc: dict[str, Any], it: Item, worktree: str) -> str:
+def _worker_config_dir(plan: Plan, doc: dict[str, Any], it: Item, worktree: str) -> str | None:
     """Resolve a worker's account marker before the launcher chooses its account."""
     if it.claude_config_dir:
         return it.claude_config_dir
@@ -3180,11 +3183,20 @@ def _worker_config_dir(plan: Plan, doc: dict[str, Any], it: Item, worktree: str)
     path = Path(worktree)
     while path == root or root in path.parents:
         marker = path / ".claude-account"
+        try:
+            marker.stat()
+        except FileNotFoundError:
+            path = path.parent
+            continue
+        except OSError:
+            return None
         if marker.is_file():
             try:
                 value = marker.read_text().splitlines()[0].strip()
-            except (OSError, IndexError):
-                raise EngineError(f"could not read account marker {marker}") from None
+            except OSError:
+                return None
+            except IndexError:
+                raise EngineError(f"account marker {marker} is empty") from None
             account = Path(value).expanduser()
             if not account.is_absolute():
                 raise EngineError(f"account marker {marker} needs an absolute config directory")
@@ -3573,7 +3585,16 @@ def dep_pass(plan: Plan, plan_dir: Path, world: World) -> tuple[list[str], list[
             continue
         want = deps_mod.step_skills(sts[iid])
         told = set(rec.get("deps_told", []))
-        account = rec.get("claude_config_dir") or _pm_config_dir(plan, snap)
+        account = rec.get("claude_config_dir")
+        if not account:
+            try:
+                account = _worker_config_dir(plan, snap, it,
+                                             rec.get("worktree") or it.repo)
+            except EngineError:
+                continue  # an unreadable marker cannot identify this worker's account
+            if account is None:
+                continue
+        account = account or _pm_config_dir(plan, snap)
         if account not in worker_scans:
             own_sources = dep_sources(plan, world, account)
             if own_sources is None:

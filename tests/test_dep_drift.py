@@ -523,6 +523,28 @@ def test_worker_uses_its_recorded_account_when_it_differs_from_pm(box, tmp_path,
     assert engine.dep_pass(plan, d, w) == ([], [])
 
 
+def test_worker_started_before_account_field_uses_its_worktree_marker(box, tmp_path,
+                                                                       monkeypatch, told):
+    plan, d = plan_at(tmp_path)
+    other = tmp_path / "worker-account"
+    skill = other / "skills" / "zamu"
+    skill.mkdir(parents=True)
+    (skill / "SKILL.md").write_text("worker v1")
+    worktrees = tmp_path / "repo" / ".worktrees"
+    worktrees.mkdir(parents=True)
+    (worktrees / ".claude-account").write_text(str(other) + "\n")
+    monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(box.cdir))
+    w = engine.World(now=lambda: T0, which=box.which)
+    engine.attach(d, w, "/r", "pm")
+    engine.dep_baseline(plan, d, w)
+    worker(d, "running", engine.worker_dep_baseline(plan, w, str(other)))
+    with store.transaction(d) as doc:
+        doc["items"]["a"]["worktree"] = str(worktrees / "a")
+    (skill / "SKILL.md").write_text("worker v2")
+    engine.dep_pass(plan, d, w)
+    assert len(told) == 1 and "worker-account" in told[0][1]
+
+
 def test_existing_source_not_reported_missing_when_other_root_is_discovered(box, tmp_path):
     plan, d = plan_at(tmp_path)
     engine.dep_baseline(plan, d, box.world())
