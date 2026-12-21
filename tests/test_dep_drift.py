@@ -9,7 +9,7 @@ from pathlib import Path
 
 import pytest
 
-from zamu import cli, config, deps, engine, render, store, watch
+from zamu import cli, config, deps, engine, launch, render, store, watch
 from zamu.plan import PlanError, parse
 
 from fakes import git
@@ -430,6 +430,109 @@ def test_the_service_carries_the_account_config_dir(tmp_path):
     _, _, _, unit = watch.service_files(tmp_path, {"CLAUDE_CONFIG_DIR": "/x/claude"})
     assert 'Environment="CLAUDE_CONFIG_DIR=/x/claude"' in unit
     assert "CLAUDE_CONFIG_DIR" in watch.SERVICE_ENV and "ZAMU_DEP_CLIS" in watch.SERVICE_ENV
+
+
+def test_plan_account_is_parsed_for_first_pm_start(tmp_path):
+    account = tmp_path / "other-account"
+    repo = tmp_path / "pm-repo"
+    plan, _ = plan_at(tmp_path, f'claude_config_dir = "{account}"\npm_repo = "{repo}"\n')
+    assert plan.claude_config_dir == str(account)
+    assert plan.pm_repo == str(repo)
+
+
+def test_first_pm_start_uses_the_plans_repo_and_account(tmp_path):
+    account = tmp_path / "account"
+    repo = tmp_path / "pm-repo"
+    plan, d = plan_at(tmp_path, f'claude_config_dir = "{account}"\npm_repo = "{repo}"\n')
+    (d / "pm.md").write_text("PM brief")
+    w = engine.World(now=lambda: T0, cwd=lambda: str(d))
+    ln = engine.prepare_pm(plan, d, config.Config(engines={"claude": ("claude-acct",)}),
+                           w, "start", "pm-session")
+    assert ln.worktree == str(repo)
+    assert ln.claude_config_dir == str(account)
+    assert "-c" in ln.steps[0].argv and str(repo) in ln.steps[0].argv
+    assert f"CLAUDE_CONFIG_DIR={account}" in ln.steps[0].argv
+    assert "claude" in ln.steps[0].argv and "claude-acct" not in ln.steps[0].argv
+
+
+def test_worker_account_marker_overrides_the_pm_account(tmp_path):
+    plan, d = plan_at(tmp_path, f'claude_config_dir = "{tmp_path / "pm"}"\n')
+    worktrees = tmp_path / "repo" / ".worktrees"
+    worktrees.mkdir(parents=True)
+    (worktrees / ".claude-account").write_text("~/.claude\n")
+    assert engine._worker_config_dir(plan, {}, plan.items["a"],
+                                     str(worktrees / "a")) == str(Path.home() / ".claude")
+
+
+def test_worker_launch_uses_its_recorded_account_without_directory_wrapper(tmp_path):
+    plan, _ = plan_at(tmp_path)
+    account = str(tmp_path / "worker-account")
+    ln = launch.plan_launch(plan, plan.items["a"], tmux_session="pm",
+                            claude=("claude-acct", "--flag"), default_branch="main",
+                            worktree_exists=True, branch_exists=False, config_dir=account)
+    argv = ln.steps[-1].argv
+    assert f"CLAUDE_CONFIG_DIR={account}" in argv
+    assert "claude" in argv and "claude-acct" not in argv
+    assert ln.claude_config_dir == account
+
+
+def test_watcher_uses_attached_pm_account_despite_its_own_environment(box, tmp_path, monkeypatch):
+    plan, d = plan_at(tmp_path)
+    monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(box.cdir))
+    w = engine.World(now=lambda: T0, which=box.which)
+    engine.attach(d, w, "/r", "pm")
+    engine.dep_baseline(plan, d, w)
+    monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(tmp_path / "different-account"))
+    assert engine.dep_pass(plan, d, w) == ([], [])
+    assert engine.dep_pass(plan, d, w) == ([], [])
+    assert not engine.deps_line(store.read(d))
+
+
+def test_rebaseline_keeps_the_pm_account_when_called_from_another_account(box, tmp_path,
+                                                                          monkeypatch):
+    plan, d = plan_at(tmp_path)
+    monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(box.cdir))
+    w = engine.World(now=lambda: T0, which=box.which)
+    engine.attach(d, w, "/r", "pm")
+    monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(tmp_path / "different-account"))
+    engine.dep_baseline(plan, d, w, why="rebaseline")
+    for _ in range(2):
+        result = watch.tick(d, config.Config(), lambda: w, oracles_due=True, notify=False)
+        assert not any(line.startswith("tools:") for line in result.changes)
+    assert store.read(d)["deps"]["config_dir"] == str(box.cdir)
+
+
+def test_worker_uses_its_recorded_account_when_it_differs_from_pm(box, tmp_path, monkeypatch,
+                                                                   told):
+    plan, d = plan_at(tmp_path)
+    other = tmp_path / "worker-account"
+    skill = other / "skills" / "zamu"
+    skill.mkdir(parents=True)
+    (skill / "SKILL.md").write_text("worker v1")
+    monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(box.cdir))
+    w = engine.World(now=lambda: T0, which=box.which)
+    engine.attach(d, w, "/r", "pm")
+    engine.dep_baseline(plan, d, w)
+    base = engine.worker_dep_baseline(plan, w, str(other))
+    worker(d, "running", base)
+    with store.transaction(d) as doc:
+        doc["items"]["a"]["claude_config_dir"] = str(other)
+    (skill / "SKILL.md").write_text("worker v2")
+    assert engine.dep_pass(plan, d, w)[0] == ["tools: told a its zamu skill changed"]
+    assert len(told) == 1 and "worker-account" in told[0][1]
+    assert engine.dep_pass(plan, d, w) == ([], [])
+
+
+def test_existing_source_not_reported_missing_when_other_root_is_discovered(box, tmp_path):
+    plan, d = plan_at(tmp_path)
+    engine.dep_baseline(plan, d, box.world())
+    other = tmp_path / "another"
+    other.mkdir()
+    w = engine.World(now=lambda: T0, which=lambda name: None)
+    with store.transaction(d) as doc:
+        doc["deps"]["config_dir"] = str(other)
+    wake, _ = engine.dep_pass(plan, d, w)
+    assert all("no longer found" not in line for line in wake)
 
 
 # --- the second hostile review ---------------------------------------------------------------

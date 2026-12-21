@@ -1938,7 +1938,9 @@ def prepare(plan: Plan, plan_dir: Path, cfg: Config, world: World, ids: list[str
             branch_exists=False if exists else launch_mod.branch_exists(it.repo, it.topic, world.run),
             session=session, worktree=kept, changed=changed, parked=parked,
             model=spec.model, reasoning_effort=spec.reasoning_effort,
-            tier=rec.get("tier", "") if relaunch or parked else it.tier))
+            tier=rec.get("tier", "") if relaunch or parked else it.tier,
+            config_dir=(rec.get("claude_config_dir") if relaunch or parked else "") or
+            _worker_config_dir(plan, doc, it, wt)))
     return out
 
 
@@ -2068,7 +2070,8 @@ def commit_launch(plan: Plan, plan_dir: Path, cfg: Config, world: World,
                             "--admit-override WHY.")
     # Read outside the locks: a dozen git calls. A resumed conversation still holds the skill
     # text it loaded before, so it keeps its old baseline (below).
-    dep_base = worker_dep_baseline(plan, world)
+    dep_base = (worker_dep_baseline(plan, world, ln.claude_config_dir)
+                if ln.claude_config_dir else worker_dep_baseline(plan, world))
     # Two PMs launching at once could each see the last free slot. The machine lock makes the
     # check-then-launch atomic across plans; the plan lock below still guards this plan's state.
     with store.locked(config.home(), wait=120), store.locked(plan_dir):
@@ -2115,6 +2118,7 @@ def commit_launch(plan: Plan, plan_dir: Path, cfg: Config, world: World,
         rec["tier"] = ln.tier
         rec["model"] = ln.model
         rec["reasoning_effort"] = ln.reasoning_effort
+        rec["claude_config_dir"] = ln.claude_config_dir or str(deps_mod.config_dir())
         state = (rec.get("parked", {}).get("prior_state", "running") if was_parked else
                  rec.get("state") if ln.resume or rec.get("state") in graph.ACTIVE else "running")
         rec.update({"state": state,
@@ -3162,9 +3166,32 @@ def attach(plan_dir: Path, world: World, repo: str, target: str, pane: str = "",
         old = doc.get("pm", {})
         doc["pm"] = {"repo": repo, "target": target, "pane": pane,
                      "tmux_session": tmux_session, "since": _iso(world.now()),
+                     "claude_config_dir": str(deps_mod.config_dir()),
                      "status": "attached", "ask_count": old.get("ask_count", 0),
                      "dead_ask": old.get("dead_ask", "")}
     return f"worker reports will message {target} in {repo}"
+
+
+def _worker_config_dir(plan: Plan, doc: dict[str, Any], it: Item, worktree: str) -> str:
+    """Resolve a worker's account marker before the launcher chooses its account."""
+    if it.claude_config_dir:
+        return it.claude_config_dir
+    root = Path.home() / "code"
+    path = Path(worktree)
+    while path == root or root in path.parents:
+        marker = path / ".claude-account"
+        if marker.is_file():
+            try:
+                value = marker.read_text().splitlines()[0].strip()
+            except (OSError, IndexError):
+                raise EngineError(f"could not read account marker {marker}") from None
+            account = Path(value).expanduser()
+            if not account.is_absolute():
+                raise EngineError(f"account marker {marker} needs an absolute config directory")
+            return str(account)
+        path = path.parent
+    return (doc.get("pm", {}).get("claude_config_dir") or plan.claude_config_dir
+            or doc.get("deps", {}).get("config_dir") or "")
 
 
 def prepare_pm(plan: Plan, plan_dir: Path, cfg: Config, world: World, action: str,
@@ -3174,7 +3201,7 @@ def prepare_pm(plan: Plan, plan_dir: Path, cfg: Config, world: World, action: st
     if not brief.is_file():
         raise EngineError(f"{brief} is missing; write the plan's standing PM brief first.")
     pm = store.read(plan_dir).get("pm", {})
-    repo = pm.get("repo") or world.cwd()
+    repo = pm.get("repo") or plan.pm_repo or world.cwd()
     session = tmux_session or pm.get("tmux_session", "")
     if not repo:
         raise EngineError("no PM repo is recorded and the current directory is unavailable.")
@@ -3198,7 +3225,9 @@ def prepare_pm(plan: Plan, plan_dir: Path, cfg: Config, world: World, action: st
                               f"from session-coord; {_repair_action(repair)}.")
     elif action == "restart":
         raise EngineError("no PM has been attached to restart; use `zamu pm start`.")
-    return replace(launch_mod.plan_pm_launch(plan, repo, session, cfg.engines["claude"]),
+    account = plan.claude_config_dir or pm.get("claude_config_dir") or ""
+    return replace(launch_mod.plan_pm_launch(plan, repo, session, cfg.engines["claude"],
+                                             account),
                    pm_guard=(target, pm.get("status", ""), pm.get("since", "")))
 
 
@@ -3207,7 +3236,8 @@ def commit_pm(plan: Plan, plan_dir: Path, cfg: Config, world: World,
     """Start the PM and record the fresh target under the plan lock."""
     # Recheck just before the state transaction, including session-coord's liveness answer.
     current = prepare_pm(plan, plan_dir, cfg, world, action, ln.tmux_session)
-    if current.worktree != ln.worktree or current.pm_guard != ln.pm_guard:
+    if (current.worktree != ln.worktree or current.pm_guard != ln.pm_guard or
+            current.claude_config_dir != ln.claude_config_dir):
         raise EngineError("the PM attachment changed since planning the launch; run the command again.")
     with store.transaction(plan_dir) as doc:
         pm = doc.get("pm", {})
@@ -3216,6 +3246,7 @@ def commit_pm(plan: Plan, plan_dir: Path, cfg: Config, world: World,
         got = launch_mod.execute(ln, world.run)
         doc["pm"] = {**pm, "repo": ln.worktree, "target": ln.pm_target, "pane": got.get("pane", ""),
                      "tmux_session": ln.tmux_session,
+                     "claude_config_dir": ln.claude_config_dir,
                      "status": "starting", "since": _iso(world.now())}
         for field_name in ("session", "coord_pid", "coord_start", "registry_loss"):
             doc["pm"].pop(field_name, None)
@@ -3378,12 +3409,13 @@ def reap(plan: Plan, plan_dir: Path, cfg: Config, world: World, go: bool,
 
 # --- dependency drift ------------------------------------------------------------------------
 
-def dep_sources(plan: Plan, world: World) -> "list[deps_mod.Source] | None":
+def dep_sources(plan: Plan, world: World, config_dir: str = "") -> "list[deps_mod.Source] | None":
     """The tool sources this plan's sessions depend on, or None when they could not be found."""
     try:
         if world.dep_sources is not None:
             return world.dep_sources(plan)
-        return deps_mod.discover(deps_mod.config_dir(), deps_mod.cli_names(), world.which,
+        return deps_mod.discover(Path(config_dir) if config_dir else deps_mod.config_dir(),
+                                 deps_mod.cli_names(), world.which,
                                  plan.depends_on_tools)
     except (OSError, ValueError, TypeError, AttributeError):
         # Discovery reads files other programs write; a shape it did not expect is could not look.
@@ -3398,6 +3430,11 @@ def _snap_id(snap: dict[str, Any]) -> str:
     return str(snap.get("head") or snap.get("sha") or snap.get("hash") or "")
 
 
+def _pm_config_dir(plan: Plan, doc: dict[str, Any]) -> str:
+    return (doc.get("pm", {}).get("claude_config_dir") or plan.claude_config_dir
+            or doc.get("deps", {}).get("config_dir") or str(deps_mod.config_dir()))
+
+
 def dep_baseline(plan: Plan, plan_dir: Path, world: World, why: str = "pm") -> str:
     """Record what every tool source is now, as the version the PM session started on.
 
@@ -3405,25 +3442,27 @@ def dep_baseline(plan: Plan, plan_dir: Path, world: World, why: str = "pm") -> s
     acted on a change. A source that cannot be read is left out of the baseline, and the next
     check reports it once as unreadable.
     """
-    sources = dep_sources(plan, world)
-    if sources is None:
-        return "tools baseline: could not find the tool sources; nothing recorded"
-    snaps = _dep_snaps(sources)
     now = world.now()
     with store.transaction(plan_dir) as doc:
+        account = _pm_config_dir(plan, doc)
+        sources = dep_sources(plan, world, account)
+        if sources is None:
+            return "tools baseline: could not find the tool sources; nothing recorded"
+        snaps = _dep_snaps(sources)
         good = {k: v for k, v in snaps.items() if v is not None}
-        doc["deps"] = {"at": _iso(now), "base": good, "seen": dict(good), "changes": {},
+        doc["deps"] = {"at": _iso(now), "config_dir": account,
+                       "base": good, "seen": dict(good), "changes": {},
                        "unreadable": [], "labels": {s.key: s.label for s in sources}}
-    _event(plan_dir, now, "", "deps_baseline", why=why, sources=len(good),
-           unreadable=len(snaps) - len(good))
+        _event(plan_dir, now, "", "deps_baseline", why=why, sources=len(good),
+               unreadable=len(snaps) - len(good))
     bad = sorted(s.label for s in sources if snaps[s.key] is None)
     return (f"tools baseline: {len(good)} sources recorded"
             + (f"; unreadable: {', '.join(bad)}" if bad else ""))
 
 
-def worker_dep_baseline(plan: Plan, world: World) -> dict[str, Any] | None:
+def worker_dep_baseline(plan: Plan, world: World, config_dir: str = "") -> dict[str, Any] | None:
     """The sources' versions at a worker's launch, so it is told only about later changes."""
-    sources = dep_sources(plan, world)
+    sources = dep_sources(plan, world, config_dir)
     if sources is None:
         return None
     return {k: v for k, v in _dep_snaps(sources).items() if v is not None}
@@ -3453,11 +3492,15 @@ def dep_pass(plan: Plan, plan_dir: Path, world: World) -> tuple[list[str], list[
     nothing, since a CLI runs fresh on every call, so it is recorded but does not wake the PM.
     Live workers are told, once, about a changed skill their current step uses.
     """
-    sources = dep_sources(plan, world)
+    snap = store.read(plan_dir)
+    account = _pm_config_dir(plan, snap)
+    baseline_account = (snap.get("deps") or {}).get("config_dir")
+    if baseline_account and baseline_account != account:
+        return [], []  # attach and its baseline have not completed as one transaction
+    sources = dep_sources(plan, world, account)
     if sources is None:
         return [], []
     snaps = _dep_snaps(sources)
-    snap = store.read(plan_dir)
     dd = snap.get("deps")
     now = world.now()
     # Lines are kept with the source they are about until the write, so a pass that loses a
@@ -3499,6 +3542,21 @@ def dep_pass(plan: Plan, plan_dir: Path, world: World) -> tuple[list[str], list[
         found = {s.key for s in sources}
         labels = dd.get("labels", {})
         for key in sorted(set(base) - found):
+            # A source can still exist but be absent from another account's discovery graph.
+            # That is not evidence that the source has disappeared.
+            if not key.startswith("plugin:"):
+                try:
+                    Path(key).stat()
+                except FileNotFoundError:
+                    pass
+                except OSError:
+                    if key not in unread:
+                        unread.add(key)
+                        wake_k.append((key, f"tools: {labels.get(key, key)} unreadable ({key}); "
+                                            "not counted as a change"))
+                    continue
+                else:
+                    continue
             if key not in unread:
                 unread.add(key)
                 wake_k.append((key, f"tools: {labels.get(key, key)} no longer found ({key}); "
@@ -3506,6 +3564,7 @@ def dep_pass(plan: Plan, plan_dir: Path, world: World) -> tuple[list[str], list[
 
     tells: list[tuple[str, str, str]] = []
     sts = graph.states(plan, snap)
+    worker_scans: dict[str, tuple[list[deps_mod.Source], dict[str, dict | None]]] = {}
     for iid, it in plan.items.items():
         rec = snap.get("items", {}).get(iid, {})
         wbase = rec.get("deps_base")
@@ -3514,8 +3573,15 @@ def dep_pass(plan: Plan, plan_dir: Path, world: World) -> tuple[list[str], list[
             continue
         want = deps_mod.step_skills(sts[iid])
         told = set(rec.get("deps_told", []))
-        for s in sources:
-            cur, wb = snaps[s.key], wbase.get(s.key)
+        account = rec.get("claude_config_dir") or _pm_config_dir(plan, snap)
+        if account not in worker_scans:
+            own_sources = dep_sources(plan, world, account)
+            if own_sources is None:
+                continue
+            worker_scans[account] = own_sources, _dep_snaps(own_sources)
+        own_sources, own_snaps = worker_scans[account]
+        for s in own_sources:
+            cur, wb = own_snaps[s.key], wbase.get(s.key)
             if cur is None or wb is None or deps_mod.same(cur, wb):
                 continue
             d = deps_mod.diff(s, wb, cur)
@@ -3533,7 +3599,8 @@ def dep_pass(plan: Plan, plan_dir: Path, world: World) -> tuple[list[str], list[
     if dd:
         with store.transaction(plan_dir) as doc:
             live = doc.get("deps")
-            if live and live.get("at") == dd.get("at"):
+            if (live and live.get("at") == dd.get("at") and
+                    live.get("config_dir") == dd.get("config_dir")):
                 drop: set[str] = set()
                 for key, (prev, cur, rec) in updates.items():
                     if live["seen"].get(key) != prev:

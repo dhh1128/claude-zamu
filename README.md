@@ -103,7 +103,12 @@ A PM can run for weeks, so zamu notices when the tools it depends on change unde
 ```toml
 [plan]
 depends_on_tools = ["~/code/me/prompts/chat-voice/chat-voice.md"]
+# Give these before the first PM start when its account differs from the caller's.
+claude_config_dir = "~/.claude-tessera"
+pm_repo = "/home/me/code/tessera/docs"
 ```
+
+`zamu attach` records the PM's effective `CLAUDE_CONFIG_DIR` for later watcher passes. A plan's `claude_config_dir` selects the account before the first attachment and for a fresh PM launch; the attached PM's actual account governs drift checks while it runs. `pm_repo` chooses the working directory for the first `pm start`; later starts reuse the attached PM's repo. Workers inherit the PM account unless a `.claude-account` file in their worktree or a parent under `~/code` names another account, or their item sets `claude_config_dir` explicitly. The worker account is saved at launch for later tool checks. The default account is written as `~/.claude` and launched with `CLAUDE_CONFIG_DIR` unset.
 
 `attach` and `pm start|restart --go` record each source's HEAD commit, or a content hash for a file outside git. On the oracle cadence the watcher compares the local checkouts (it never fetches) and reports each new version once, classified per changed path: `cli` needs nothing, `skill:<name>` means read the current SKILL.md it names (re-invoking a skill does not reload it), and `session` (CLAUDE.md, hooks, settings) means a `continue-handoff` at the next quiet point. A change only to CLIs is logged without waking the PM. The board shows `tools: 2 changed since PM start (session: CLAUDE.core.md; skill: merge-pr)` until `zamu pm rebaseline <plan>`. A live worker is told once when a skill its current step uses changed: zamu's own always, merge-pr and land while it is in review.
 

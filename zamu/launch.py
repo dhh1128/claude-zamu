@@ -50,6 +50,7 @@ class Launch:
     tmux_session: str = ""   # for PM launches, recorded again once the window is open
     pm_target: str = ""      # PM display name, also used as the session-coord target
     pm_guard: tuple[str, str, str] = ("", "", "")  # target, status, since before a PM launch
+    claude_config_dir: str = ""
     engine: str = "claude"
     parked: bool = False
     tier: str = ""
@@ -96,7 +97,8 @@ def worker_prompt(plan: Plan, it: Item, worktree: str, resume: bool, changed: st
     )
 
 
-def plan_pm_launch(plan: Plan, repo: str, tmux_session: str, claude: Sequence[str]) -> Launch:
+def plan_pm_launch(plan: Plan, repo: str, tmux_session: str, claude: Sequence[str],
+                   config_dir: str = "") -> Launch:
     """Build a fresh PM launch from the brief stored beside the plan."""
     sid = str(uuid.uuid4())
     name = f"{plan.name}-prj"
@@ -106,20 +108,28 @@ def plan_pm_launch(plan: Plan, repo: str, tmux_session: str, claude: Sequence[st
               f"--repo {shlex.quote(repo)} --target {shlex.quote(name)}`, then run "
               f"`zamu pulse --plan {shlex.quote(plan.name)}`. Continue from the plan's "
               "on-disk state and brief; this is a fresh session.")
-    cmd = [*claude, "-n", name, "--session-id", sid, prompt]
+    account_env = (["env", "-u", "CLAUDE_CONFIG_DIR"] if
+                   config_dir and Path(config_dir) == Path.home() / ".claude" else
+                   ["env", f"CLAUDE_CONFIG_DIR={config_dir}"] if config_dir else [])
+    # claude-acct chooses from cwd and would override a declared plan account.
+    command = (["claude", *claude[1:]] if config_dir and claude and
+               Path(claude[0]).name == "claude-acct" else list(claude))
+    cmd = account_env + [*command, "-n", name, "--session-id", sid, prompt]
     shell = ["sh", "-c", '"$@"; exec "${SHELL:-/bin/sh}" -l', f"zamu-pm:{sid}", *cmd]
     tmux = ("tmux", "new-window", "-d", "-P", "-F", "#{pane_id}", "-t",
             f"{tmux_session}:", "-n", name, "-c", repo, *shell)
     return Launch("pm", sid, repo, "", False,
                   (Step(tmux, "open a window running the PM", capture="pane"),),
-                  token=sid, tmux_session=tmux_session, pm_target=name)
+                  token=sid, tmux_session=tmux_session, pm_target=name,
+                  claude_config_dir=config_dir)
 
 
 def plan_launch(plan: Plan, it: Item, *, tmux_session: str, claude: Sequence[str],
                 default_branch: str, worktree_exists: bool, branch_exists: bool,
                 session: str | None = None, worktree: str = "", engine: str = "claude",
                 changed: str = "", parked: bool = False, model: str = "",
-                reasoning_effort: str = "", tier: str | None = None) -> Launch:
+                reasoning_effort: str = "", tier: str | None = None,
+                config_dir: str = "") -> Launch:
     """The exact commands for one launch. `session` given means resume that conversation.
 
     `worktree` names a tree the worker already used -- an adopted worker may have run in the
@@ -148,9 +158,18 @@ def plan_launch(plan: Plan, it: Item, *, tmux_session: str, claude: Sequence[str
                       "keep worker reports out of git"))
     target = f"{tmux_session}:" if tmux_session else ""
     if engine == "claude":
-        cmd = list(claude) + (["--resume", sid] if resume else ["--session-id", sid])
+        command = (["claude", *claude[1:]] if config_dir and claude and
+                   Path(claude[0]).name == "claude-acct" else list(claude))
+        cmd = command + (["--resume", sid] if resume else ["--session-id", sid])
         if model:
             cmd += ["--model", model]
+        if config_dir:
+            # The default account keeps CLAUDE_CONFIG_DIR unset, since Claude stores its
+            # credentials differently in that case.
+            account_env = (["env", "-u", "CLAUDE_CONFIG_DIR"] if
+                           Path(config_dir) == Path.home() / ".claude" else
+                           ["env", f"CLAUDE_CONFIG_DIR={config_dir}"])
+            cmd = account_env + cmd
     else:
         cmd = list(claude)  # other engines take the prompt as their first argument
         if engine == "codex":
@@ -185,7 +204,7 @@ def plan_launch(plan: Plan, it: Item, *, tmux_session: str, claude: Sequence[str
     return Launch(it.id, sid, wt, it.topic, resume, tuple(steps), token=sid, engine=engine,
                   parked=parked,
                   tier=it.tier if tier is None else tier, model=model,
-                  reasoning_effort=reasoning_effort)
+                  reasoning_effort=reasoning_effort, claude_config_dir=config_dir)
 
 
 # --- facts about the repo, gathered before planning ---------------------------------------

@@ -57,6 +57,7 @@ class Item:
     engine: str | tuple[str, ...] = "claude"   # preference order, or a legacy single engine
     tier: str = ""         # judgement needed; empty uses the engine's default model
     model: str = ""        # explicit model id overrides a tier mapping
+    claude_config_dir: str = ""  # optional worker account when it differs from the PM's
     rests_on: tuple[str, ...] = ()   # pins whose movement makes this item's evidence stale
     #: Other repos this item's work lands in. `repo` is where its worker starts; a change that
     #: spans a test suite and a library touches both, and merges queue in each.
@@ -121,6 +122,9 @@ class Plan:
     #: Paths of tools the plan depends on beyond the account's skills, hooks, CLAUDE.md chain,
     #: settings, plugins and CLIs, which are found without being named.
     depends_on_tools: tuple[str, ...] = ()
+    #: Account and checkout for the PM, including before its first attachment.
+    claude_config_dir: str = ""
+    pm_repo: str = ""
     #: A worker waiting, stuck, or quiet at an idle prompt this long wakes the PM with a round:
     #: one line and its pane tail. 0 turns rounds off.
     wait_rounds_minutes: float = 30.0
@@ -233,7 +237,8 @@ def parse(text: str, path: Path, name: str | None = None) -> Plan:
     items: dict[str, Item] = {}
     allowed = {"title", "kind", "repo", "topic", "depends_on", "oracle", "brief", "question",
                "due", "estimate", "state", "ref", "base", "engine", "rests_on", "touches",
-               "waiting_on", "nag_after", "ask_when", "tier", "model", "watch_prs", "merged_by"}
+               "waiting_on", "nag_after", "ask_when", "tier", "model", "watch_prs", "merged_by",
+               "claude_config_dir"}
     default_merger = _merged_by(meta.get("merged_by", "plan"), f"{path} [plan]")
     for iid, d in raw_items.items():
         where = f"item {iid!r}"
@@ -274,6 +279,10 @@ def parse(text: str, path: Path, name: str | None = None) -> Plan:
             raise PlanError(f"{where}: model must be a nonempty string when set.")
         if "\x00" in model:
             raise PlanError(f"{where}: model contains a NUL byte.")
+        item_account = d.get("claude_config_dir", "")
+        if not isinstance(item_account, str) or (item_account and
+                not Path(item_account).expanduser().is_absolute()):
+            raise PlanError(f"{where}: claude_config_dir must be an absolute path when set.")
         items[iid] = Item(
             id=iid, title=title, kind=kind, repo=repo,
             topic=str(d.get("topic", "")).strip() or iid,
@@ -288,6 +297,7 @@ def parse(text: str, path: Path, name: str | None = None) -> Plan:
             base=str(d.get("base", "")).strip(),
             engine=_engines(d.get("engine", "claude"), where),
             tier=tier, model=model.strip(),
+            claude_config_dir=str(Path(item_account).expanduser()) if item_account else "",
             rests_on=_strs(d.get("rests_on"), where, "rests_on"),
             touches=tuple(_path(t, base) for t in _strs(d.get("touches"), where, "touches")),
             waiting_on=str(d.get("waiting_on", "")).strip(),
@@ -328,6 +338,11 @@ def parse(text: str, path: Path, name: str | None = None) -> Plan:
         raise PlanError(f"{path} [plan]: wait_rounds_minutes must be a number of minutes, "
                         "0 or more (0 turns wait rounds off).")
     rules = str(meta.get("rules", "")).strip()
+    account = meta.get("claude_config_dir", "")
+    pm_repo = meta.get("pm_repo", "")
+    for key, value in (("claude_config_dir", account), ("pm_repo", pm_repo)):
+        if not isinstance(value, str) or (value and not Path(value).expanduser().is_absolute()):
+            raise PlanError(f"{path} [plan]: {key} must be an absolute path when set.")
     plan = Plan(name=name or str(meta.get("name") or base.name), path=path, items=items,
                 common_brief=_path(str(meta.get("common_brief", "")), base),
                 due=plan_due, max_workers=mw, autolaunch=bool(meta.get("autolaunch", False)),
@@ -338,6 +353,8 @@ def parse(text: str, path: Path, name: str | None = None) -> Plan:
                 admit=admit, admit_timeout=admit_timeout,
                 depends_on_tools=tuple(_path(t, base) for t in _strs(
                     meta.get("depends_on_tools"), f"{path} [plan]", "depends_on_tools")),
+                claude_config_dir=str(Path(account).expanduser()) if account else "",
+                pm_repo=str(Path(pm_repo).expanduser()) if pm_repo else "",
                 wait_rounds_minutes=float(rounds))
     validate(plan)
     return plan
