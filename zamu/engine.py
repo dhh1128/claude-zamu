@@ -325,26 +325,43 @@ def park_due(plan: Plan, plan_dir: Path, cfg: Config, world: World, *,
                 continue
             force = (graph.states(plan, doc)[iid] == "review" and
                      (it.merged_by == "external" or iid in (force_review or set())))
+            def refuse(reason: str) -> None:
+                if force:
+                    rec["park_refusal"] = reason
+
             if graph.states(plan, doc)[iid] in graph.ACTIVE and not rec.get("ours"):
                 last = _parse(rec.get("last_report", ""))
                 if ((rec.get("waiting") or rec.get("stuck")) and last and
                         (now - last).total_seconds() >= cfg.park_after_minutes * 60):
                     rec["park_refusal"] = "window ownership and resume path are not proven"
+                elif force:
+                    rec["park_refusal"] = "window ownership is not proven (ours is false)"
                 else:
                     rec.pop("park_refusal", None)
                 continue
             if (graph.states(plan, doc)[iid] not in graph.ACTIVE or
                     rec.get("worker") not in ("live", "starting") or not rec.get("ours") or
                     not rec.get("pane") or not rec.get("worktree")):
+                refuse("worker is not live or its pane or worktree is missing: "
+                       f"worker={rec.get('worker', '?')}, pane={rec.get('pane') or '-'}, "
+                       f"worktree={rec.get('worktree') or '-'}")
                 continue
             pane = rec["pane"]
             bell = doc.get("workers", {}).get(rec.get("wid") or iid, {}).get("doorbell", {})
             if (bell.get("state") in ("queued", "unconfirmed", "submitted") and
                     bell.get("pane", pane) == pane):
+                if iid in (force_review or set()):
+                    rec["park_refusal"] = f"worker has unread doorbell {bell['state']} in pane {pane}"
                 continue  # wait for the inbox pass to prove this wake was consumed
             rec.pop("park_refusal", None)
             identity = rec.get("token") or rec.get("session")
-            if not identity or world.pane_has_session(pane, identity) is not True:
+            if not identity:
+                refuse("pane ownership cannot be checked: no recorded token or session")
+                continue
+            owner = world.pane_has_session(pane, identity)
+            if owner is not True:
+                refuse(f"pane {pane} ownership {'could not be read' if owner is None else 'does not match'} "
+                       f"recorded identity {identity[:8]}")
                 continue
             siblings = companions or set()
             if companions is not None:
@@ -352,6 +369,8 @@ def park_due(plan: Plan, plan_dir: Path, cfg: Config, world: World, *,
                 current = {other for other in worker.get("items", [])
                            if graph.states(plan, doc).get(other) in graph.ACTIVE}
                 if current != {iid, *siblings}:
+                    refuse(f"worker item set changed: expected {', '.join(sorted({iid, *siblings}))}, "
+                           f"found {', '.join(sorted(current))}")
                     continue
             if siblings and any(
                 graph.states(plan, doc).get(other) not in graph.ACTIVE or
@@ -361,13 +380,18 @@ def park_due(plan: Plan, plan_dir: Path, cfg: Config, world: World, *,
                     for key in ("wid", "pane", "worktree", "session", "token", "engine", "ours"))
                 for other in siblings
             ):
+                refuse("companion item is active, not waiting, or has a different worker identity")
                 continue
             if not scanned:
                 processes = world.scan()
                 scanned = True
             tree = _pane_tree(world, pane, processes)
             activity = world.pane_activity(pane)
-            if tree is None or activity is None:
+            if tree is None:
+                refuse(f"pane {pane} process tree could not be read")
+                continue
+            if activity is None:
+                refuse(f"pane {pane} activity could not be read")
                 continue
             tree = [p for p in tree if not procs_mod.is_ssh_controlmaster_mux(p)]
             # The root shell and engine are expected. An extra process can be a merge/CI
@@ -379,10 +403,19 @@ def park_due(plan: Plan, plan_dir: Path, cfg: Config, world: World, *,
             rec["park_sample"] = {"cpu": signature, "since": since,
                                   "last_report": rec.get("last_report")}
             if len(tree) > 2 and not (force and _only_reporter_in_tree(tree, reporter_pid)):
+                engine_name = rec.get("engine", "claude")
+                expected = next((p for p in tree[1:] if p.cmd.split()
+                                 and engine_name in p.cmd.split()[0]), tree[1])
+                extras = [p for p in tree[1:] if p.pid != expected.pid]
+                shown = ", ".join(f"pid {p.pid} ({' '.join(p.cmd.split())[:100] or '?'})"
+                                  for p in extras[:3])
+                refuse(f"extra process in pane tree: {shown}")
                 continue
             stable = _parse(since)
             if stable is None or (not force and
                     (now - stable).total_seconds() < cfg.park_after_minutes * 60):
+                if stable is None:
+                    refuse("pane process sample time could not be read")
                 continue
             blocked = rec.get("waiting") or rec.get("stuck")
             last = _parse(rec.get("last_report", ""))
@@ -392,10 +425,12 @@ def park_due(plan: Plan, plan_dir: Path, cfg: Config, world: World, *,
                           (now - last).total_seconds() >= cfg.park_after_minutes * 60 and
                           now.timestamp() - activity >= cfg.park_after_minutes * 60)
             if not (force or reported_long or quiet_long):
+                refuse("worker is still active and has not waited long enough to park")
                 continue
             capture = world.pane_capture(pane)
             if ((capture is not None and pane_mod.background_shells_running(capture)) or
                     (capture is None and rec.get("pane_shells_running"))):
+                refuse("pane shows a background shell still running")
                 continue
             session = rec.get("session") if rec.get("engine", "claude") == "claude" else rec.get("codex_session")
             if rec.get("engine") == "codex" and not session:
@@ -408,13 +443,16 @@ def park_due(plan: Plan, plan_dir: Path, cfg: Config, world: World, *,
             rec.pop("park_refusal", None)
             locked = (world.merge_locked or world.coord.merge_locked)(it.repo) if not force else False
             if not force and locked is not False:
+                refuse("merge lock is held or could not be checked")
                 continue
             try:
                 rc, out, _err = world.run(["git", "-C", rec["worktree"], "status", "--porcelain",
                                            "--untracked-files=all"])
-            except (OSError, subprocess.TimeoutExpired):
+            except (OSError, subprocess.TimeoutExpired) as exc:
+                refuse(f"git status could not inspect worktree: {exc}")
                 continue
             if rc != 0:
+                refuse(f"git status failed with exit {rc}")
                 continue
             dirty = [line[3:] for line in out.splitlines() if len(line) >= 4]
             reason = ("external PR review" if force and it.merged_by == "external" else
@@ -430,9 +468,11 @@ def park_due(plan: Plan, plan_dir: Path, cfg: Config, world: World, *,
             open_asks = world.coord.open_asks(it.repo) if asks else None
             try:
                 rc, _out, _err = world.run(["tmux", "kill-window", "-t", pane])
-            except (OSError, subprocess.TimeoutExpired):
+            except (OSError, subprocess.TimeoutExpired) as exc:
+                refuse(f"tmux could not close pane {pane}: {exc}")
                 continue
             if rc != 0:
+                refuse(f"tmux could not close pane {pane}: exit {rc}")
                 continue
             prior_state = graph.states(plan, doc)[iid]
             rec["state"] = "parked"
@@ -2368,8 +2408,8 @@ def worker_park(plan: Plan, plan_dir: Path, world: World, wid: str) -> str:
     if not changes:
         reason = store.read(plan_dir)["items"].get(iid, {}).get("park_refusal", "")
         raise EngineError(f"worker {wid} could not be parked safely"
-                          + (f": {reason}" if reason else "; check pane ownership, process tree, "
-                             "conversation, and merge lock."))
+                          + (f": {reason}" if reason else ": park check ended without evidence; "
+                             "run zamu pulse and retry."))
     return changes[0]
 
 

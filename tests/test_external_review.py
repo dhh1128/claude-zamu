@@ -94,6 +94,42 @@ def test_review_report_parks_immediately_and_tells_pm_once(tmp_path):
     assert engine.waits(plan, doc, NOW + dt.timedelta(hours=2)) == []
 
 
+def test_parked_item_does_not_dump_park_record_keys_as_info(tmp_path):
+    plan, _ = setup(tmp_path)
+    engine.report(plan, tmp_path, world([]), "a", "review", "PR ready")
+    board = render.board(plan, store.read(tmp_path), Config(), NOW)
+    assert "parked: a (parked, waits on external PR review)" in board
+    assert "info:" not in board
+
+
+def test_manual_park_names_extra_process_blocking_it(tmp_path):
+    plan, _ = setup(tmp_path, external=False)
+    with store.transaction(tmp_path) as doc:
+        doc["items"]["a"]["state"] = "review"
+    with pytest.raises(engine.EngineError, match=r"extra process in pane tree: pid 987654 .*gh pr checks"):
+        engine.worker_park(plan, tmp_path, world([], extra=True), "worker-a")
+
+
+def test_manual_park_names_failed_pane_ownership_check(tmp_path):
+    plan, _ = setup(tmp_path, external=False)
+    with store.transaction(tmp_path) as doc:
+        doc["items"]["a"]["state"] = "review"
+    w = world([])
+    w.pane_has_session = lambda pane, identity: False
+    with pytest.raises(engine.EngineError, match=r"pane %1 ownership does not match recorded identity sid"):
+        engine.worker_park(plan, tmp_path, w, "worker-a")
+
+
+def test_manual_park_names_unread_worker_doorbell(tmp_path):
+    plan, _ = setup(tmp_path, external=False)
+    with store.transaction(tmp_path) as doc:
+        doc["items"]["a"]["state"] = "review"
+        doc["items"]["a"]["park_refusal"] = "previous refusal"
+        doc["workers"]["worker-a"]["doorbell"] = {"state": "queued", "pane": "%1"}
+    with pytest.raises(engine.EngineError, match="unread doorbell queued"):
+        engine.worker_park(plan, tmp_path, world([]), "worker-a")
+
+
 def test_reporter_process_does_not_block_park_but_other_work_does(tmp_path):
     plan, _ = setup(tmp_path)
     engine.report(plan, tmp_path, world([], reporter=True, extra=True), "a", "review", "PR")

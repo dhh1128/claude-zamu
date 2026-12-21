@@ -591,6 +591,14 @@ def snapshot(cfg: Config, world: World, *, claude_projects: Path | None = None,
     return result
 
 
+_STATE_LABELS = {
+    "done": ("Done", "done"), "running": ("Run", "running"),
+    "review": ("Rev", "review"), "parked": ("Parked", "parked"),
+    "ready": ("Ready", "ready"), "blocked": ("Blocked", "blocked"),
+    "abandoned": ("Abandoned", "abandoned"),
+}
+
+
 def board(data: dict[str, Any]) -> str:
     box = data["box"]
     engines = ",".join(f"{e} {box['workers'].get(e, 0)}/{box['engine_caps'].get(e, '∞')}"
@@ -600,9 +608,7 @@ def board(data: dict[str, Any]) -> str:
     if box["budgets"]:
         lines.append("budgets " + " ".join(f"{e}:{r.get('verdict', '?')}" for e, r in box["budgets"].items()))
     for p in data["plans"]:
-        labels = {"done": "Done", "running": "Run", "review": "Rev", "ready": "Ready",
-                  "blocked": "Blocked", "abandoned": "Abandoned"}
-        counts = ",".join(f"{labels[s]}{n}" for s, n in p["counts"].items() if n)
+        counts = ",".join(f"{_STATE_LABELS[s][0]}{n}" for s, n in p["counts"].items() if n)
         held = ",".join(f"{e}:{n}" for e, n in sorted(p["workers"].items())) or "none"
         rss = "?" if p["rss_bytes"] is None else f"{p['rss_bytes'] / 1048576:.0f}M"
         cpu = "?" if p["cpu_pct"] is None else f"{p['cpu_pct']:g}%"
@@ -649,9 +655,8 @@ def dashboard(data: dict[str, Any], scope: str | None) -> str:
     detail = data["dashboard"]
     selected = lambda identifier: scope is None or identifier.startswith(scope + "/")
     lines = [f"dashboard {scope or 'all'} ({detail['now'][:16]})"]
-    labels = {"done": "done", "running": "running", "review": "review", "ready": "ready", "blocked": "blocked", "abandoned": "abandoned"}
     for p in data["plans"]:
-        counts = ", ".join(f"{n} {labels[s]}" for s, n in p["counts"].items() if n)
+        counts = ", ".join(f"{n} {_STATE_LABELS[s][1]}" for s, n in p["counts"].items() if n)
         peer_count = p.get("peer_waits", 0)
         peer_note = f"; {peer_count} waiting on peers or PM" if peer_count else ""
         lines.append(f"{p['name']}: {counts}; PM {p['pm']}; {p['waits']} waiting on Daniel{peer_note}")

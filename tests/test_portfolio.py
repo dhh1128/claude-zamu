@@ -5,9 +5,10 @@ import json
 from pathlib import Path
 from types import SimpleNamespace
 
-from zamu import budgets, config, portfolio, procs
+from zamu import budgets, config, graph, portfolio, procs
 from zamu.config import Config
 from zamu.engine import World
+from zamu.plan import parse
 from zamu.procs import Proc
 
 NOW = dt.datetime(2026, 10, 14, 12, tzinfo=dt.timezone.utc)
@@ -29,6 +30,29 @@ def plan(root, name, items, *, pins="", state=None, autolaunch=True):
     (d / "plan.toml").write_text(f"[plan]\nautolaunch = {str(autolaunch).lower()}\n" + items + pins)
     (d / "state.json").write_text(json.dumps(state or {"items": {}, "pm": {}}))
     return d
+
+
+def test_portfolio_and_dashboard_render_every_graph_state(tmp_path):
+    states = graph.FINAL + graph.ACTIVE + graph.PARKED + ("ready", "blocked")
+    items = "".join(f'[items.{state}]\nkind="build"\ntitle="{state}"\nrepo="/r"\noracle="manual"\n'
+                    + ('depends_on=["ready"]\n' if state == "blocked" else "") for state in states)
+    records = {state: {"state": state} for state in states if state not in ("ready", "blocked")}
+    root = config.plans_dir()
+    root.mkdir(parents=True)
+    d = plan(root, "alpha", items, state={"items": records, "pm": {}})
+    parsed = parse((d / "plan.toml").read_text(), d / "plan.toml")
+    assert set(graph.states(parsed, {"items": records}).values()) == set(states)
+    fake = World(now=lambda: NOW, scan=lambda: [], run=lambda argv: (0, "active", ""))
+    data = portfolio.snapshot(Config(), fake, dashboard=True,
+                              claude_projects=tmp_path / "missing", codex_sessions=tmp_path / "missing")
+    board = portfolio.board(data)
+    dashboard = portfolio.dashboard(data, "alpha")
+    board_labels = {"done": "Done", "abandoned": "Abandoned", "running": "Run",
+                    "review": "Rev", "parked": "Parked", "ready": "Ready",
+                    "blocked": "Blocked"}
+    for state in states:
+        assert f"{board_labels[state]}1" in board
+        assert f"1 {state}" in dashboard
 
 
 def test_portfolio_ranks_asks_and_finds_cross_plan_conflicts(tmp_path):

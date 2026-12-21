@@ -230,9 +230,9 @@ def summary(plan: Plan, doc: dict[str, Any], cfg: Config, now: dt.datetime) -> d
     for iid in plan.items:
         if sts[iid] == "parked":
             r = recs.get(iid, {})
-            info = r.get("parked", {})
-            parked.append(f"{iid} (parked, waits on {_short(info.get('reason', '?'), 70)}"
-                          f"{', asks ' + ', '.join(info['asks']) if info.get('asks') else ''})")
+            parked_info = r.get("parked", {})
+            parked.append(f"{iid} (parked, waits on {_short(parked_info.get('reason', '?'), 70)}"
+                          f"{', asks ' + ', '.join(parked_info['asks']) if parked_info.get('asks') else ''})")
         if sts[iid] in graph.ACTIVE:
             r = recs.get(iid, {})
             who = f"[{r['wid']}] " if r.get("wid") and r["wid"] != iid else ""
