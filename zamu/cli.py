@@ -432,11 +432,17 @@ def cmd_launch(args) -> int:
 def cmd_resume(args) -> int:
     plan, d = _load(args)
     cfg, w = config.load(), world()
+    message = args.message_opt or args.message or ""
     ln, = engine.prepare(plan, d, cfg, w, [args.item], parked=True,
                          unblocked=args.unblocked or "")
     got = engine.commit_launch(plan, d, cfg, w, ln,
-                               admit_override=(args.admit_override or "").strip())
+                               admit_override=(args.admit_override or "").strip(),
+                               resume_message=message)
     print(f"resumed {args.item} in pane {got.get('pane', '?')}")
+    if message:
+        delivered = engine.deliver_resume_messages(plan, d, w)
+        print("message delivered through zamu tell" if args.item in delivered else
+              "message queued for tracked delivery when the worker is registered")
     return 0
 
 
@@ -747,6 +753,8 @@ def build_parser() -> argparse.ArgumentParser:
     s = sub.add_parser("resume", help="resume a parked worker in its saved conversation")
     plan_arg(s)
     s.add_argument("item")
+    s.add_argument("message", nargs="?", help="message to deliver through zamu tell once the worker is up")
+    s.add_argument("--message", dest="message_opt", help="message to deliver after resume, in any argument order")
     s.add_argument("--unblocked", metavar="WHY", help="PM says an unlabelled or unfiled wait is over")
     s.add_argument("--admit-override", metavar="WHY",
                    help="skip the plan's admit hook for this resume, when the user directs it; logged")

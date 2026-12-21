@@ -909,6 +909,7 @@ def pulse(plan: Plan, plan_dir: Path, cfg: Config, world: World,
             _message_pm(pm, world, plan.name, outcome, line)
     if pr_owed and cfg.pr_tell_workers:
         _tell_pr_news(plan, plan_dir, world, pr_owed)
+    deliver_resume_messages(plan, plan_dir, world)
     doorbell_pass(plan, plan_dir, world)
     parked = park_due(plan, plan_dir, cfg, world)
     if notify_parks:
@@ -1768,7 +1769,7 @@ def _busy(items: dict[str, Any], states: dict[str, str] | None = None) -> set[st
     for iid, rec in items.items():
         st = states.get(iid) if states is not None else rec.get("state")
         if (st in graph.ACTIVE and (rec.get("session") or rec.get("pane") or rec.get("wid"))
-                and rec.get("worker") not in ("dead", "retired")):
+                and rec.get("worker") not in ("dead", "retired", "parked")):
             busy.add(rec.get("wid") or iid)
     return busy
 
@@ -1783,7 +1784,7 @@ def engine_load(plan: Plan, doc: dict[str, Any]) -> dict[str, int]:
         for iid, rec in items.items():
             if (rec.get("state") in graph.ACTIVE and (rec.get("session") or rec.get("pane")
                                                        or rec.get("wid"))
-                    and rec.get("worker") not in ("dead", "retired")):
+                    and rec.get("worker") not in ("dead", "retired", "parked")):
                 w = rec.get("wid") or iid
                 if w not in seen:
                     seen.add(w)
@@ -1814,7 +1815,7 @@ def engine_holders(plan: Plan, doc: dict[str, Any], name: str) -> list[str]:
         for iid, rec in items.items():
             wid = rec.get('wid') or iid
             if (wid not in seen and rec.get('state') in graph.ACTIVE
-                    and rec.get('worker') != 'dead'
+                    and rec.get('worker') not in ('dead', 'parked')
                     and (rec.get('session') or rec.get('pane') or rec.get('wid'))
                     and rec.get('engine', plan.items[iid].engines[0] if not prefix and iid in plan.items else 'claude') == name):
                 holders.append(prefix + iid)
@@ -2065,7 +2066,9 @@ def prepare(plan: Plan, plan_dir: Path, cfg: Config, world: World, ids: list[str
         changed = ""
         if parked:
             info = rec.get("parked", {})
-            if sts[iid] != "parked" or not info.get("session"):
+            if (not info.get("session") or
+                    not (sts[iid] == "parked" or
+                         (rec.get("worker") == "parked" and sts[iid] in graph.ACTIVE))):
                 raise EngineError(f"{iid} has no parked conversation to resume.")
             asks = info.get("asks", [])
             if not unblocked:
@@ -2339,7 +2342,7 @@ def ready_to_fill(plan: Plan, plan_dir: Path, cfg: Config,
 
 def commit_launch(plan: Plan, plan_dir: Path, cfg: Config, world: World,
                   ln: launch_mod.Launch, gated: bool = False,
-                  admit_override: str = "") -> dict[str, str]:
+                  admit_override: str = "", resume_message: str = "") -> dict[str, str]:
     """Execute one launch and record it. The cap is re-checked under the lock.
 
     Every start and restart of a worker passes through here, so the plan's admit hook is asked
@@ -2364,7 +2367,10 @@ def commit_launch(plan: Plan, plan_dir: Path, cfg: Config, world: World,
     with store.locked(config.home(), wait=120), store.locked(plan_dir):
         doc = store.read(plan_dir)
         used, cap = slots(plan, doc, cfg)
-        was_parked = doc.get("items", {}).get(ln.item, {}).get("state") == "parked"
+        parked_rec = doc.get("items", {}).get(ln.item, {})
+        was_parked = (bool(parked_rec.get("parked", {}).get("session")) and
+                      (parked_rec.get("state") == "parked" or
+                       parked_rec.get("worker") == "parked"))
         if ln.parked and (not was_parked or
                           doc["items"][ln.item].get("parked", {}).get("session") != ln.session):
             raise EngineError(f"{ln.item}'s parked conversation changed; prepare resume again.")
@@ -2408,7 +2414,8 @@ def commit_launch(plan: Plan, plan_dir: Path, cfg: Config, world: World,
         rec["model"] = ln.model
         rec["reasoning_effort"] = ln.reasoning_effort
         rec["claude_config_dir"] = ln.claude_config_dir or str(deps_mod.config_dir())
-        state = (rec.get("parked", {}).get("prior_state", "running") if was_parked else
+        state = ("running" if was_parked and rec.get("parked", {}).get("prior_state") == "review" else
+                 rec.get("parked", {}).get("prior_state", "running") if was_parked else
                  rec.get("state") if ln.resume or rec.get("state") in graph.ACTIVE else "running")
         rec.update({"state": state,
                     "session": ln.session if engine == "claude" else ln.token,
@@ -2429,10 +2436,12 @@ def commit_launch(plan: Plan, plan_dir: Path, cfg: Config, world: World,
             rec.pop("parked", None)
             rec.pop("park_sample", None)
             _clear_flags(rec)
+            if resume_message.strip():
+                rec["resume_message"] = resume_message
         registered = _register_worker(doc, rec["wid"], engine, rec.get("session", ""), rec["pane"],
                                       ln.worktree, ln.item, ours=True, token=ln.token)
-        if registered.get("worker") == "retired":
-            registered["worker"] = "starting"
+        registered["worker"] = "starting"
+        if registered.get("retired_at"):
             registered.pop("retired_at", None)
         rec["last_line"] = "relaunched" if ln.resume else "launched"
         if not ((ln.resume or was_parked) and rec.get("deps_base")):
@@ -3232,6 +3241,26 @@ def doorbell_pass(plan: Plan, plan_dir: Path, world: World) -> None:
                     f"doorbell for {wid}: send failed in pane {pane}")))
 
 
+def deliver_resume_messages(plan: Plan, plan_dir: Path, world: World) -> list[str]:
+    """Retry a resume message until the relaunched pane is registered and mail is filed."""
+    snap = store.read(plan_dir)
+    pending = [(iid, rec["resume_message"]) for iid, rec in snap.get("items", {}).items()
+               if iid in plan.items and rec.get("resume_message") and
+               rec.get("state") in graph.ACTIVE and rec.get("worker") not in ("dead", "parked")]
+    delivered = []
+    for iid, message in pending:
+        try:
+            tell(plan, plan_dir, world, iid, message)
+        except EngineError:
+            continue  # registration can lag the new pane; the next pulse retries
+        with store.transaction(plan_dir) as doc:
+            rec = doc.get("items", {}).get(iid, {})
+            if rec.get("resume_message") == message:
+                rec.pop("resume_message", None)
+                delivered.append(iid)
+    return delivered
+
+
 def tell(plan: Plan, plan_dir: Path, world: World, item_or_wid: str, text: str) -> str:
     """File to a recorded worker, then ring through zamu's durable doorbell path."""
     if not text.strip():
@@ -3360,6 +3389,9 @@ def _apply_report(plan: Plan, plan_dir: Path, doc: dict[str, Any], iid: str, sta
     """Apply a command or file report while the plan transaction is held."""
     it = plan.items[iid]
     rec = _rec(doc, iid)
+    if rec.get("parked") and (rec.get("state") == "parked" or
+                               rec.get("worker") == "parked"):
+        raise EngineError(f"{iid}'s worker is parked; resume its conversation before reporting.")
     closed = False
     if rec.get("state") in graph.FINAL or it.pinned:
         outcome = f"{iid} is already {it.pinned or rec['state']}; report recorded only"
