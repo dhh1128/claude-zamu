@@ -133,6 +133,7 @@ zamu resume <id> --unblocked "why"   PM clears a wait with no named ask
 zamu adopt <id> --session <sid>   take on a worker started by hand
 zamu worker add <wid> --engine codex|subagent|claude [--pane] [--session]
 zamu worker list              show registered workers and their last checked status
+zamu worker repoint <wid> --worktree <new-path>   recover a live worker after its repo moves
 zamu worker retire <wid> [--keep-worktree]   close a proven window; keep the branch; active named-ask waits require --keep-worktree
 zamu assign <id> <wid>      give an item to a registered worker; prints its brief
 zamu tell [--plan <p>] <item|wid> "<text>"   file mail for its recorded worker and ring its pane
@@ -164,6 +165,8 @@ PM commands use the tmux session and repo recorded by `attach`; `--tmux-session`
 `~/.local/state/zamu/plans/<name>/`: `plan.toml` and `pm.md` (yours), `state.json` and `events.jsonl` (zamu's). Override the root with `ZAMU_HOME`. Workers' worktrees are `<repo>/.worktrees/<topic>`.
 
 A worker confined to its worktree can append a newline terminated report to `<worktree>/.zamu/reports`: `<ISO time> <running|review|done|stuck|waiting> <one line>`. Each pulse reads complete new lines from active workers and handles them like `zamu report`. zamu creates `.zamu/.gitignore` when it launches a worktree.
+
+If a repository moves while its worker is live, update that item's `repo` path in the plan, have the worker register its session with session-coord from the moved worktree, then run `zamu worker repoint <wid> --worktree <new-repo>/.worktrees/<topic>`. The command checks the registration, pane, process and linked branch, repairs Git's worktree pointers, and updates the saved worker and item paths. It refuses when the old worktree still exists or the evidence disagrees.
 
 A `waiting` report without `--on` is a wait on Daniel, except when its line names A/Q IDs and at least one is open in the item's ask queues; the open IDs become named ask targets, and already closed IDs are called out. `--on` names a file path, one or more `A-` or `Q-` ask IDs in the item's repository, or `pm` for a worker queued by its PM. Use `--on file:READY` for a missing extensionless file, or `--on ask:Q-ABCD,Q-EFGH` to name asks explicitly; bare paths and ask IDs remain accepted when their kind is clear. Pulse records a file's modification time and size at report time and calls attention when they change; it likewise calls attention once when any observed open ask closes. A target change stays on the board until the worker reports progress. Session names are not accepted because session-coord does not expose message history to zamu. File reports can infer named open asks from the line; use the command for explicit file and PM targets.
 

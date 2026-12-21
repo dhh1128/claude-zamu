@@ -481,6 +481,9 @@ def cmd_worker(args) -> int:
             raise ConfigError("`worker park` needs an id.")
         print(engine.worker_park(plan, d, world(), args.wid))
         return 0
+    if args.action == "repoint":
+        print(engine.worker_repoint(plan, d, world(), args.wid, args.worktree))
+        return 0
     engine.refresh_idle_workers(plan, d, world())
     doc = store.read(d)
     ws = doc.get("workers", {})
@@ -814,7 +817,7 @@ def build_parser() -> argparse.ArgumentParser:
     s = sub.add_parser("worker", help="register an agent someone else started, or list workers")
     plan_arg(s)
     ws = s.add_subparsers(dest="action", required=True)
-    for action in ("add", "list", "retire", "park"):
+    for action in ("add", "list", "retire", "park", "repoint"):
         w = ws.add_parser(action)
         w.add_argument("--plan", default=argparse.SUPPRESS,
                        help="plan name or path (default $ZAMU_PLAN, or the only plan)")
@@ -829,6 +832,9 @@ def build_parser() -> argparse.ArgumentParser:
         if action == "retire":
             w.add_argument("--keep-worktree", action="store_true",
                            help="retire the worker without removing its worktree")
+        if action == "repoint":
+            w.add_argument("--worktree", required=True,
+                           help="moved linked worktree, after updating the item's repo in plan.toml")
         w.set_defaults(func=cmd_worker)
     s = sub.add_parser("assign", help="give an item to a registered worker; prints its brief")
     plan_arg(s)

@@ -2549,6 +2549,80 @@ def worker_park(plan: Plan, plan_dir: Path, world: World, wid: str) -> str:
     return changes[0]
 
 
+def worker_repoint(plan: Plan, plan_dir: Path, world: World, wid: str,
+                   worktree: str) -> str:
+    """Re-point one live worker after its repository and linked tree move together."""
+    if plan.source_hash is not None and _plan_current(plan) is not True:
+        raise EngineError("plan.toml changed while recovering the worker; reload it and retry.")
+    snap = store.read(plan_dir)
+    worker = snap.get("workers", {}).get(wid)
+    if worker is None:
+        raise EngineError(f"no worker {wid!r} in plan {plan.name!r}.")
+    old = worker.get("worktree", "")
+    pane = worker.get("pane", "")
+    identity = worker.get("token") or worker.get("session")
+    if (not old or Path(old).exists() or not pane or not identity or
+            worker.get("worker") in ("parked", "retired")):
+        raise EngineError(f"worker {wid} needs a missing old worktree and a live, identified pane.")
+    items = [iid for iid in worker.get("items", []) if iid in plan.items and
+             snap.get("items", {}).get(iid, {}).get("worktree") == old]
+    if not items:
+        raise EngineError(f"worker {wid} has no item at its recorded worktree.")
+    target = Path(worktree).expanduser().resolve()
+    old_path = Path(old)
+    current = plan.items[items[-1]]
+    repo = Path(current.repo).resolve()
+    if (old_path.parent.name != ".worktrees" or
+            target != repo / ".worktrees" / old_path.name or
+            not target.is_dir() or target == old_path):
+        raise EngineError("new worktree must be the same named linked tree below the item's current repo; update plan.toml first.")
+    if any(Path(plan.items[iid].repo).resolve() != repo for iid in items):
+        raise EngineError("worker's items disagree on the moved repository; inspect them first.")
+    rows = world.coord.board(str(repo))
+    if rows is None:
+        raise EngineError("session-coord registration could not be read; nothing changed.")
+    matches = [row for row in rows if row.get("pane") == pane and
+               (not worker.get("session") or row.get("session_id") == worker["session"])]
+    if (len(matches) != 1 or matches[0].get("engine") not in
+            (None, "", worker.get("engine")) or
+            matches[0].get("workdir") != str(target)):
+        raise EngineError("session-coord has no unique worker identity at the new worktree; register the worker there first.")
+    if (world.pane_exists(pane) is not True or
+            world.pane_has_session(pane, identity) is not True or
+            world.pane_cwd(pane) != str(target)):
+        raise EngineError("pane identity or current directory does not prove the moved worktree.")
+    tree = _pane_tree(world, pane, world.scan())
+    if not tree or not any(_engine_argv(proc.cmd, worker.get("engine", "")) and
+                           Path(proc.path).resolve().is_relative_to(target) for proc in tree):
+        raise EngineError("the pane's engine process is not working in the moved worktree.")
+    try:
+        rc, out, err = world.run(["git", "-C", str(repo), "worktree", "repair", str(target)])
+    except (OSError, subprocess.SubprocessError) as exc:
+        raise EngineError(f"could not repair moved Git worktree: {exc}") from exc
+    if rc != 0:
+        raise EngineError(f"could not repair moved Git worktree: {(err or out).strip()}")
+    if _linked_worktree_branch(str(repo), str(target), world) != f"refs/heads/{current.topic}":
+        raise EngineError(f"{target} is not the linked worktree for branch {current.topic}.")
+    with store.transaction(plan_dir) as doc:
+        if plan.source_hash is not None and _plan_current(plan) is not True:
+            raise EngineError("plan.toml changed while recovering the worker; reload it and retry.")
+        live = doc.get("workers", {}).get(wid)
+        if (not live or _worker_identity(live) != _worker_identity(worker) or
+                live.get("engine") != worker.get("engine") or
+                live.get("worktree") != old or Path(old).exists() or
+                any(doc.get("items", {}).get(iid, {}).get("worktree") != old for iid in items)):
+            raise EngineError("worker identity or worktree changed during the check; retry.")
+        live["worktree"] = str(target)
+        live["worker"] = "live"
+        live.pop("registry_loss", None)
+        for iid in items:
+            doc["items"][iid]["worktree"] = str(target)
+            doc["items"][iid]["worker"] = "live"
+        _event(plan_dir, world.now(), items[-1], "worker_repoint", wid=wid,
+               old_worktree=old, worktree=str(target))
+    return f"worker {wid} repointed to {target}; Git worktree repaired"
+
+
 def worker_retire(plan: Plan, plan_dir: Path, world: World, wid: str,
                   keep_worktree: bool = False) -> str:
     """Close a worker's pane, including a named ask wait when its tree is kept."""
