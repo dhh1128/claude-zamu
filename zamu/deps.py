@@ -155,7 +155,7 @@ def discover(cdir: Path, clis: tuple[str, ...], which: Callable[[str], "str | No
     skills = cdir / "skills"
     if skills.is_dir():
         for p in sorted(skills.iterdir()):
-            if p.is_dir() or p.is_symlink():
+            if not p.name.startswith(".") and p.name != "synced" and (p / "SKILL.md").is_file():
                 entries.append(Entry(SKILL + p.name, _real(p)))
     hooks = cdir / "hooks"
     if hooks.is_dir():
@@ -235,7 +235,30 @@ def snapshot(src: Source) -> dict[str, Any] | None:
     sha = rec.get("gitCommitSha") or rec.get("version") or ""
     if not isinstance(sha, str):
         return None
-    return {"sha": sha, "path": rec["installPath"]}
+    root = Path(rec["installPath"])
+    try:
+        skills = {}
+        skill_root = root / "skills"
+        if skill_root.is_dir():
+            for directory in skill_root.iterdir():
+                text = directory / "SKILL.md"
+                if text.is_file():
+                    digest = _hash_path(text)
+                    if digest is None:
+                        return None
+                    skills[directory.name] = digest
+        session = {}
+        for name in ("hooks", "hooks.json", ".claude-plugin"):
+            path = root / name
+            if path.exists():
+                digest = _hash_path(path)
+                if digest is None:
+                    return None
+                session[name] = digest
+    except OSError:
+        return None
+    return {"sha": sha, "path": rec["installPath"], "skills": skills,
+            "session": session}
 
 
 def same(a: dict[str, Any] | None, b: dict[str, Any] | None) -> bool:
@@ -303,12 +326,32 @@ def diff(src: Source, old: dict[str, Any] | None,
         if cls is not None and path not in classes.setdefault(cls, []):
             classes[cls].append(path)
 
+    def result() -> dict[str, Any]:
+        if src.kind == "plugin" and old is not None:
+            if "skills" in old and "skills" in new:
+                for name in old["skills"].keys() | new["skills"].keys():
+                    if old["skills"].get(name) != new["skills"].get(name):
+                        add(SKILL + name, f"skills/{name}/SKILL.md")
+                for cls in list(classes):
+                    if cls.startswith(SKILL):
+                        name = cls[len(SKILL):]
+                        if old["skills"].get(name) == new["skills"].get(name):
+                            classes.pop(cls)
+            if "session" in old and "session" in new:
+                if old["session"] == new["session"]:
+                    classes.pop(SESSION, None)
+                else:
+                    for name in old["session"].keys() | new["session"].keys():
+                        if old["session"].get(name) != new["session"].get(name):
+                            add(SESSION, name)
+        return {"classes": classes, "subjects": subjects}
+
     if src.kind == "file" or old is None:
         if src.kind == "plugin":
             return {"classes": _plugin_contents(new.get("path", "")), "subjects": []}
         for e in src.entries:
             add(e.cls, Path(e.path).name)
-        return {"classes": classes, "subjects": subjects}
+        return result()
     if src.kind == "git":
         repo, a, b = src.key, old.get("head", ""), new.get("head", "")
     else:
@@ -325,15 +368,16 @@ def diff(src: Source, old: dict[str, Any] | None,
            if names is not None else None)
     if names is None:
         if src.kind == "plugin":
-            return {"classes": _plugin_contents(new.get("path", "")), "subjects": []}
+            classes = _plugin_contents(new.get("path", ""))
+            return result()
         for e in src.entries:
             add(e.cls, "?")
-        return {"classes": classes, "subjects": []}
+        return result()
     for path in names.splitlines():
         if path:
             add(_classify_repo(src, path) if src.kind == "git" else _classify_plugin(path), path)
     subjects = [s for s in (log or "").splitlines() if s]
-    return {"classes": classes, "subjects": subjects}
+    return result()
 
 
 def skill_path(src: Source, snap: dict[str, Any] | None, name: str) -> str:

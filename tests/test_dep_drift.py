@@ -92,6 +92,19 @@ def test_discovery_follows_symlinks_to_one_git_source_and_keeps_plain_files(box,
     assert sources[os.path.realpath(box.cdir / "CLAUDE.md")].kind == "file"
 
 
+def test_discovery_skips_skill_buckets_without_skill_text(box):
+    for name in (".trash", "synced", "empty"):
+        (box.cdir / "skills" / name).mkdir()
+    (box.cdir / "skills" / ".hidden-skill").mkdir()
+    (box.cdir / "skills" / ".hidden-skill" / "SKILL.md").write_text("hidden")
+    (box.cdir / "skills" / "real").mkdir()
+    (box.cdir / "skills" / "real" / "SKILL.md").write_text("real")
+    classes = {e.cls for src in deps.discover(box.cdir, (), box.which) for e in src.entries}
+    assert "skill:real" in classes
+    assert not classes.intersection({"skill:.trash", "skill:synced", "skill:empty",
+                                     "skill:.hidden-skill"})
+
+
 def test_depends_on_tools_parses_and_adds_a_source(box, tmp_path):
     extra = tmp_path / "notes.md"
     extra.write_text("x")
@@ -206,8 +219,8 @@ def test_non_git_file_change_is_detected_by_content_not_mtime(box, tmp_path):
 
 
 def test_a_missing_source_is_reported_once_as_unreadable(box, tmp_path):
-    (box.cdir / "skills" / "gone").symlink_to(tmp_path / "nowhere")
-    plan, d = plan_at(tmp_path)
+    missing = tmp_path / "nowhere"
+    plan, d = plan_at(tmp_path, f'depends_on_tools = ["{missing}"]\n')
     out = engine.dep_baseline(plan, d, box.world())
     assert "unreadable: nowhere" in out
     (line,), _ = engine.dep_pass(plan, d, box.world())
@@ -237,6 +250,50 @@ def test_watcher_reports_on_the_oracle_cadence_only(box, tmp_path, monkeypatch):
     assert not any("tools:" in c for c in t.changes)
     t = watch.tick(d, config.Config(), box.world, oracles_due=True, notify=False)
     assert any("tools: devenv changed" in c for c in t.changes)
+
+
+def test_watcher_does_not_repeat_same_notice_to_same_pm_session(tmp_path, monkeypatch):
+    plan, d = plan_at(tmp_path)
+    sent = []
+    class FakeCoord:
+        def msg(self, repo, target, body):
+            sent.append((target, body))
+            return True, ""
+    with store.transaction(d) as doc:
+        doc["pm"] = {"repo": "/r", "target": "pm", "session": "session-one"}
+    monkeypatch.setattr(engine, "check_pm", lambda *args: [])
+    monkeypatch.setattr(render, "summary", lambda *args: {"attention": []})
+    world = engine.World(now=lambda: T0, coord=FakeCoord())
+    def deliver(line):
+        t = watch.Tick(plan="plan", changes=[line])
+        watch.finish_tick(t, plan, d, config.Config(), world, notify=True)
+    deliver("tools: plugin changed (skill: zamu)")
+    deliver("tools: plugin changed (skill: zamu)")
+    assert len(sent) == 1
+    deliver("tools: plugin changed (skill: merge-pr)")
+    assert len(sent) == 2
+    with store.transaction(d) as doc:
+        doc["pm"]["session"] = "session-two"
+    deliver("tools: plugin changed (skill: merge-pr)")
+    assert len(sent) == 3
+
+
+def test_watcher_retries_a_notice_that_was_not_delivered(tmp_path, monkeypatch):
+    plan, d = plan_at(tmp_path)
+    attempts = []
+    class FakeCoord:
+        def msg(self, repo, target, body):
+            attempts.append(body)
+            return (False, "offline") if len(attempts) == 1 else (True, "")
+    with store.transaction(d) as doc:
+        doc["pm"] = {"repo": "/r", "target": "pm", "session": "session-one"}
+    monkeypatch.setattr(engine, "check_pm", lambda *args: [])
+    monkeypatch.setattr(render, "summary", lambda *args: {"attention": []})
+    world = engine.World(now=lambda: T0, coord=FakeCoord())
+    for _ in range(3):
+        t = watch.Tick(plan="plan", changes=["tools: plugin changed (skill: zamu)"])
+        watch.finish_tick(t, plan, d, config.Config(), world, notify=True)
+    assert len(attempts) == 2
 
 
 # --- workers ---------------------------------------------------------------------------------
@@ -338,16 +395,61 @@ def test_plugin_update_is_classified_from_its_marketplace_commits(box, tmp_path)
         rec.write_text(json.dumps({"plugins": {"zamu@zamu": [
             {"installPath": str(path), "gitCommitSha": sha}]}}))
         return path
-    install(old)
+    old_path = install(old)
+    (old_path / "skills" / "zamu" / "SKILL.md").write_text("v1")
     plan, d = plan_at(tmp_path)
     engine.dep_baseline(plan, d, box.world())
     commit(market, "skills/zamu/SKILL.md", "v2", "zamu skill v2")
     commit(market, "zamu/engine.py", "v2", "engine v2")
     new = git("rev-parse", "HEAD", cwd=market).strip()
     path = install(new)
+    (path / "skills" / "zamu" / "SKILL.md").write_text("v2")
     (line,), _ = engine.dep_pass(plan, d, box.world())
     assert "zamu@zamu changed (skill: zamu; cli: zamu@zamu)" in line
     assert f"read {path}/skills/zamu/SKILL.md" in line
+
+
+def test_plugin_cache_bump_with_same_skill_and_hooks_is_quiet(box, tmp_path):
+    plugins = box.cdir / "plugins"
+    plugins.mkdir()
+    rec = plugins / "installed_plugins.json"
+    def install(version):
+        path = tmp_path / f"cache-{version}"
+        (path / "skills" / "zamu").mkdir(parents=True)
+        (path / "skills" / "zamu" / "SKILL.md").write_text("same")
+        (path / "hooks").mkdir()
+        (path / "hooks" / "guard").write_text("same")
+        rec.write_text(json.dumps({"plugins": {"zamu@zamu": [{"installPath": str(path),
+                                                             "gitCommitSha": version}]}}))
+        return path
+    install("a")
+    plan, d = plan_at(tmp_path)
+    engine.dep_baseline(plan, d, box.world())
+    install("b")
+    wake, _ = engine.dep_pass(plan, d, box.world())
+    assert wake == []
+    assert "skill: zamu" not in engine.deps_line(store.read(d))
+    assert "session:" not in engine.deps_line(store.read(d))
+
+
+def test_plugin_installed_content_changes_even_when_recorded_sha_does_not(box, tmp_path):
+    plugins = box.cdir / "plugins"
+    plugins.mkdir()
+    install = tmp_path / "cache"
+    (install / "skills" / "zamu").mkdir(parents=True)
+    skill = install / "skills" / "zamu" / "SKILL.md"
+    skill.write_text("v1")
+    (install / "hooks").mkdir()
+    hook = install / "hooks" / "guard"
+    hook.write_text("v1")
+    (plugins / "installed_plugins.json").write_text(json.dumps({"plugins": {"zamu@zamu": [
+        {"installPath": str(install), "gitCommitSha": "one"}]}}))
+    plan, d = plan_at(tmp_path)
+    engine.dep_baseline(plan, d, box.world())
+    skill.write_text("v2")
+    hook.write_text("v2")
+    (line,), _ = engine.dep_pass(plan, d, box.world())
+    assert "skill: zamu" in line and "session:" in line
 
 
 def test_a_shared_marketplace_counts_only_this_plugins_commits(box, tmp_path):

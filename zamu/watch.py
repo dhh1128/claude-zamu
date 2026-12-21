@@ -345,7 +345,14 @@ def finish_tick(t: Tick, plan, plan_dir: Path, cfg: config.Config,
         doc["watch"]["last_tick"] = engine._iso(now)
         pm = dict(doc.get("pm", {}))
     if notify and t.news and pm.get("repo") and pm.get("target") and pm.get("status") != "dead":
-        ok, why = w.coord.msg(pm["repo"], pm["target"], t.digest())
+        digest = t.digest()
+        # A source can be rediscovered or rebaselined while the same PM remains attached.
+        # The last successful delivery is the final guard against an identical wake.
+        identity = [pm.get("session", ""), pm.get("pane", ""), pm["target"]]
+        last = store.read(plan_dir).get("watch", {}).get("last_pm_notice", {})
+        if last.get("identity") == identity and last.get("digest") == digest:
+            return
+        ok, why = w.coord.msg(pm["repo"], pm["target"], digest)
         if not ok:
             t.errors.append(f"could not message the PM: {why}")
             # Unsaid, so still owed: the next tick says the admit transition again.
@@ -371,6 +378,10 @@ def finish_tick(t: Tick, plan, plan_dir: Path, cfg: config.Config,
                     ws.pop("admit_told", None)
                 else:
                     ws["admit_told"] = admit_told_before
+        else:
+            with store.transaction(plan_dir) as doc:
+                doc.setdefault("watch", {})["last_pm_notice"] = {
+                    "identity": identity, "digest": digest}
 
 
 def _admit_transition(t: Tick, plan, doc: dict[str, Any], watch_state: dict[str, Any]) -> None:
