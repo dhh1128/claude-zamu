@@ -119,6 +119,8 @@ class Tick:
     plan: str
     launched: list[str] = field(default_factory=list)
     changes: list[str] = field(default_factory=list)
+    #: PM dependency lines with (rendered line, source key, content-aware snapshot id).
+    dep_notices: list[tuple[str, str, str]] = field(default_factory=list)
     attention: list[str] = field(default_factory=list)   # new since the last message
     errors: list[str] = field(default_factory=list)
     #: Wait rounds: a worker each, its line and pane tail, already rationed by backoff.
@@ -212,7 +214,7 @@ def tick(plan_dir: Path, cfg: config.Config, base_world: Callable[[], engine.Wor
         # On the oracle cadence: a dozen local git reads, no fetch. CLI-only changes are logged
         # by dep_pass but do not wake the PM.
         try:
-            t.changes += engine.dep_pass(plan, plan_dir, w)[0]
+            t.changes += engine.dep_pass(plan, plan_dir, w, pm_notices=t.dep_notices)[0]
         except (store.StoreError, OSError) as e:
             t.errors.append(f"could not check tool versions: {e}")
 
@@ -345,14 +347,19 @@ def finish_tick(t: Tick, plan, plan_dir: Path, cfg: config.Config,
         doc["watch"]["last_tick"] = engine._iso(now)
         pm = dict(doc.get("pm", {}))
     if notify and t.news and pm.get("repo") and pm.get("target") and pm.get("status") != "dead":
-        digest = t.digest()
-        # A source can be rediscovered or rebaselined while the same PM remains attached.
-        # The last successful delivery is the final guard against an identical wake.
         identity = [pm.get("session", ""), pm.get("pane", ""), pm["target"]]
-        last = store.read(plan_dir).get("watch", {}).get("last_pm_notice", {})
-        if last.get("identity") == identity and last.get("digest") == digest:
+        active = [(line, key, version) for line, key, version in t.dep_notices
+                  if line in t.changes]
+        notice = {"identity": identity,
+                  "sources": sorted([key, version] for _, key, version in active)}
+        previous = store.read(plan_dir).get("watch", {}).get("last_pm_dep_notice")
+        duplicate = bool(active and previous == notice)
+        if duplicate:
+            for line, _, _ in active:
+                t.changes.remove(line)
+        if not t.news:
             return
-        ok, why = w.coord.msg(pm["repo"], pm["target"], digest)
+        ok, why = w.coord.msg(pm["repo"], pm["target"], t.digest())
         if not ok:
             t.errors.append(f"could not message the PM: {why}")
             # Unsaid, so still owed: the next tick says the admit transition again.
@@ -378,10 +385,9 @@ def finish_tick(t: Tick, plan, plan_dir: Path, cfg: config.Config,
                     ws.pop("admit_told", None)
                 else:
                     ws["admit_told"] = admit_told_before
-        else:
+        elif active and not duplicate:
             with store.transaction(plan_dir) as doc:
-                doc.setdefault("watch", {})["last_pm_notice"] = {
-                    "identity": identity, "digest": digest}
+                doc.setdefault("watch", {})["last_pm_dep_notice"] = notice
 
 
 def _admit_transition(t: Tick, plan, doc: dict[str, Any], watch_state: dict[str, Any]) -> None:

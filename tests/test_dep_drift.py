@@ -250,6 +250,7 @@ def test_watcher_reports_on_the_oracle_cadence_only(box, tmp_path, monkeypatch):
     assert not any("tools:" in c for c in t.changes)
     t = watch.tick(d, config.Config(), box.world, oracles_due=True, notify=False)
     assert any("tools: devenv changed" in c for c in t.changes)
+    assert t.dep_notices and t.dep_notices[0][1] == os.path.realpath(box.repo)
 
 
 def test_watcher_does_not_repeat_same_notice_to_same_pm_session(tmp_path, monkeypatch):
@@ -264,18 +265,62 @@ def test_watcher_does_not_repeat_same_notice_to_same_pm_session(tmp_path, monkey
     monkeypatch.setattr(engine, "check_pm", lambda *args: [])
     monkeypatch.setattr(render, "summary", lambda *args: {"attention": []})
     world = engine.World(now=lambda: T0, coord=FakeCoord())
-    def deliver(line):
-        t = watch.Tick(plan="plan", changes=[line])
+    def deliver(line, version="v1", source="plugin:zamu"):
+        t = watch.Tick(plan="plan", changes=[line],
+                       dep_notices=[(line, source, version)])
         watch.finish_tick(t, plan, d, config.Config(), world, notify=True)
     deliver("tools: plugin changed (skill: zamu)")
     deliver("tools: plugin changed (skill: zamu)")
     assert len(sent) == 1
-    deliver("tools: plugin changed (skill: merge-pr)")
+    deliver("tools: plugin changed (skill: zamu)", version="v2")
     assert len(sent) == 2
+    deliver("tools: plugin changed (skill: merge-pr)", version="v3")
+    assert len(sent) == 3
     with store.transaction(d) as doc:
         doc["pm"]["session"] = "session-two"
     deliver("tools: plugin changed (skill: merge-pr)")
-    assert len(sent) == 3
+    assert len(sent) == 4
+
+
+def test_watcher_keeps_repeated_non_tool_news(tmp_path, monkeypatch):
+    plan, d = plan_at(tmp_path)
+    sent = []
+    class FakeCoord:
+        def msg(self, repo, target, body):
+            sent.append(body)
+            return True, ""
+    with store.transaction(d) as doc:
+        doc["pm"] = {"repo": "/r", "target": "pm", "session": "session-one"}
+    monkeypatch.setattr(engine, "check_pm", lambda *args: [])
+    monkeypatch.setattr(render, "summary", lambda *args: {"attention": []})
+    world = engine.World(now=lambda: T0, coord=FakeCoord())
+    for _ in range(2):
+        t = watch.Tick(plan="plan", changes=["launched a (pane %1)"])
+        watch.finish_tick(t, plan, d, config.Config(), world, notify=True)
+    assert len(sent) == 2
+
+
+def test_watcher_keeps_other_news_when_tool_notice_repeats(tmp_path, monkeypatch):
+    plan, d = plan_at(tmp_path)
+    sent = []
+    class FakeCoord:
+        def msg(self, repo, target, body):
+            sent.append(body)
+            return True, ""
+    with store.transaction(d) as doc:
+        doc["pm"] = {"repo": "/r", "target": "pm", "session": "session-one"}
+    monkeypatch.setattr(engine, "check_pm", lambda *args: [])
+    monkeypatch.setattr(render, "summary", lambda *args: {"attention": []})
+    world = engine.World(now=lambda: T0, coord=FakeCoord())
+    line = "tools: plugin changed (skill: zamu)"
+    t = watch.Tick(plan="plan", changes=[line],
+                   dep_notices=[(line, "plugin:zamu", "v1")])
+    watch.finish_tick(t, plan, d, config.Config(), world, notify=True)
+    t = watch.Tick(plan="plan", changes=[line, "new worker launched"],
+                   dep_notices=[(line, "plugin:zamu", "v1")])
+    watch.finish_tick(t, plan, d, config.Config(), world, notify=True)
+    assert len(sent) == 2
+    assert line not in sent[-1] and "new worker launched" in sent[-1]
 
 
 def test_watcher_retries_a_notice_that_was_not_delivered(tmp_path, monkeypatch):
@@ -291,7 +336,9 @@ def test_watcher_retries_a_notice_that_was_not_delivered(tmp_path, monkeypatch):
     monkeypatch.setattr(render, "summary", lambda *args: {"attention": []})
     world = engine.World(now=lambda: T0, coord=FakeCoord())
     for _ in range(3):
-        t = watch.Tick(plan="plan", changes=["tools: plugin changed (skill: zamu)"])
+        line = "tools: plugin changed (skill: zamu)"
+        t = watch.Tick(plan="plan", changes=[line],
+                       dep_notices=[(line, "plugin:zamu", "v1")])
         watch.finish_tick(t, plan, d, config.Config(), world, notify=True)
     assert len(attempts) == 2
 
@@ -448,8 +495,16 @@ def test_plugin_installed_content_changes_even_when_recorded_sha_does_not(box, t
     engine.dep_baseline(plan, d, box.world())
     skill.write_text("v2")
     hook.write_text("v2")
-    (line,), _ = engine.dep_pass(plan, d, box.world())
+    first = []
+    (line,), _ = engine.dep_pass(plan, d, box.world(), pm_notices=first)
     assert "skill: zamu" in line and "session:" in line
+    skill.write_text("v3")
+    hook.write_text("v3")
+    second = []
+    (same_line,), _ = engine.dep_pass(plan, d, box.world(), pm_notices=second)
+    assert same_line == line
+    assert first[0][1] == second[0][1] == "plugin:zamu@zamu"
+    assert first[0][2] != second[0][2]
 
 
 def test_a_shared_marketplace_counts_only_this_plugins_commits(box, tmp_path):

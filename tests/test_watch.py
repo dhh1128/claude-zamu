@@ -359,9 +359,7 @@ def test_merge_queue_notifies_only_for_new_members(tmp_path):
     assert len(c.msgs) == 2
     engine.report(plan, d, pm_world, "i0", "review", "PR 0")
     watch.tick(d, config.load(), _world(c, ran), oracles_due=False)
-    # The queue gained a member again, but its digest matches the last notice delivered
-    # to this PM session, so another identical wake would add no information.
-    assert len(c.msgs) == 2
+    assert len(c.msgs) == 3
 
 
 def test_numbers_in_attention_do_not_make_it_new():

@@ -3716,7 +3716,8 @@ def _subjects(subjects: list[str], n: int = 3) -> str:
     return " — " + "; ".join(subjects[:n]) + more
 
 
-def dep_pass(plan: Plan, plan_dir: Path, world: World) -> tuple[list[str], list[str]]:
+def dep_pass(plan: Plan, plan_dir: Path, world: World, *,
+             pm_notices: list[tuple[str, str, str]] | None = None) -> tuple[list[str], list[str]]:
     """Compare every tool source with the PM's baseline and each worker's; report each change once.
 
     Returns (lines that need the PM, lines that need nothing). A change only to CLIs needs
@@ -3885,6 +3886,9 @@ def dep_pass(plan: Plan, plan_dir: Path, world: World) -> tuple[list[str], list[
                 live["unreadable"] = sorted(((was | unread) - cleared) & in_play)
                 wake += [ln for k, ln in wake_k if k not in drop]
                 quiet = [ln for k, ln in quiet_k if k not in drop]
+                if pm_notices is not None:
+                    pm_notices.extend((ln, k, deps_mod.notice_id(snaps.get(k)))
+                                      for k, ln in wake_k if k not in drop)
         for line in wake + quiet:
             _event(plan_dir, now, "", "deps", line=line)
     for iid, tag, text in tells:

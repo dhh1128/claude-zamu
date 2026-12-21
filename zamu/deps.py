@@ -270,6 +270,15 @@ def same(a: dict[str, Any] | None, b: dict[str, Any] | None) -> bool:
     return a == b
 
 
+def notice_id(snap: dict[str, Any] | None) -> str:
+    """Content-aware version for a PM notice; omit cache path and file mtime."""
+    if snap is None:
+        return "unreadable"
+    value = {key: snap[key] for key in ("head", "sha", "hash", "skills", "session")
+             if key in snap}
+    return hashlib.sha256(json.dumps(value, sort_keys=True).encode()).hexdigest()
+
+
 def _classify_repo(src: Source, path: str) -> str | None:
     """The class of a changed path in a git source: the most specific entry containing it.
 
