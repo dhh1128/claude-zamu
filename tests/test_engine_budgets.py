@@ -6,7 +6,7 @@ from pathlib import Path
 
 import pytest
 
-from zamu import budgets, cli, engine, render, store
+from zamu import budgets, cli, engine, render, store, watch
 from zamu import config
 from zamu.config import Config, ModelSpec
 from zamu.plan import parse
@@ -341,6 +341,93 @@ def test_divergent_accounts_hold_claude_from_top_level_admission():
     assert budgets.choice(('claude',), cfg, {}, {'claude': reading})[0] is None
 
 
+@pytest.mark.parametrize('other_admit, top_verdict', [(None, 'unknown'), (False, 'not-now')])
+def test_plan_ignores_other_claude_accounts_held_or_unknown(tmp_path, monkeypatch,
+                                                             other_admit, top_verdict):
+    plan = parse('[items.a]\ntitle="A"\nkind="build"\nrepo="/r"\noracle="manual"\n'
+                 'engine="claude"\nclaude_config_dir="/home/test/.claude"\n',
+                 tmp_path / 'plan.toml')
+    cfg = Config(engines={'claude': ('claude-acct',)}, budgets={'claude': budgets.CLAUDE_METER})
+    normal = {'account': 'claude', 'admit': True, 'reason': 'weekly 11%',
+              'used_pct': 11, 'resets_at': '2026-12-09T16:00:00+00:00'}
+    other = {'account': 'claude-tessera', 'admit': other_admit, 'reason': 'no weekly reading'}
+    raw = {'claude': {'verdict': top_verdict, 'data': {'admit': other_admit,
+           'reason': 'claude-tessera: no weekly reading', 'accounts': [other, normal]}}}
+    monkeypatch.setattr(budgets, 'refresh', lambda *args, **kwargs: raw)
+    monkeypatch.setattr(budgets, 'read', lambda: raw)
+    w = engine.World(now=lambda: NOW)
+    assert engine.ready_to_fill(plan, tmp_path, cfg, w) == ['a']
+    summary = render.summary(plan, store.read(tmp_path), cfg, NOW)
+    assert not any('budget unknown' in line for line in summary['attention'])
+    assert summary['budgets']['claude']['verdict'] == 'admit'
+    assert [a['account'] for a in summary['budgets']['claude']['data']['accounts']] == ['claude']
+
+
+def test_plan_used_account_without_reading_is_unknown(tmp_path, monkeypatch):
+    plan = parse('[items.a]\ntitle="A"\nkind="build"\nrepo="/r"\noracle="manual"\n'
+                 'engine="claude"\nclaude_config_dir="/home/test/.claude-tessera"\n',
+                 tmp_path / 'plan.toml')
+    cfg = Config(engines={'claude': ('claude-acct',)}, budgets={'claude': budgets.CLAUDE_METER})
+    raw = {'claude': {'verdict': 'admit', 'data': {'admit': True, 'accounts': [
+           {'account': 'claude', 'admit': True, 'reason': 'weekly 11%'}]}}}
+    monkeypatch.setattr(budgets, 'read', lambda: raw)
+    summary = render.summary(plan, store.read(tmp_path), cfg, NOW)
+    assert summary['budgets']['claude']['verdict'] == 'unknown'
+    assert any('claude-tessera' in line and 'budget unknown' in line
+               for line in summary['attention'])
+
+
+def test_plan_omits_budget_for_unused_engine(tmp_path, monkeypatch):
+    plan = parse('[items.a]\ntitle="A"\nkind="build"\nrepo="/r"\noracle="manual"\n'
+                 'engine="codex"\n[items.b]\ntitle="B"\nkind="build"\nrepo="/r"\n'
+                 'oracle="manual"\nengine="claude"\n', tmp_path / 'plan.toml')
+    cfg = Config(engines={'claude': ('claude-acct',), 'codex': ('codex',)},
+                 budgets={'claude': budgets.CLAUDE_METER, 'codex': ('probe', 'codex')})
+    raw = {'claude': {'verdict': 'unknown', 'data': {'reason': 'no reading'}},
+           'codex': {'verdict': 'admit', 'data': {'figure': '11%'}}}
+    monkeypatch.setattr(budgets, 'read', lambda: raw)
+    with store.transaction(tmp_path) as doc:
+        doc['items']['b'] = {'state': 'done'}
+    summary = render.summary(plan, store.read(tmp_path), cfg, NOW)
+    assert set(summary['budgets']) == {'codex'}
+    assert not any('claude budget unknown' in line for line in summary['attention'])
+
+
+def test_plan_account_selects_default_claude_worker_budget(tmp_path, monkeypatch):
+    plan = parse('[plan]\nclaude_config_dir="/home/test/.claude"\n'
+                 '[items.a]\ntitle="A"\nkind="build"\nrepo="/r"\noracle="manual"\n',
+                 tmp_path / 'plan.toml')
+    cfg = Config(budgets={'claude': budgets.CLAUDE_METER})
+    raw = {'claude': {'verdict': 'unknown', 'data': {'admit': None, 'accounts': [
+        {'account': 'claude-tessera', 'admit': None, 'reason': 'no reading'},
+        {'account': 'claude', 'admit': True, 'reason': 'weekly 11%'}]}}}
+    monkeypatch.setattr(budgets, 'read', lambda: raw)
+    summary = render.summary(plan, store.read(tmp_path), cfg, NOW)
+    assert summary['budgets']['claude']['verdict'] == 'admit'
+
+
+def test_watcher_does_not_page_plan_for_unused_account_unknown(tmp_path, monkeypatch):
+    (tmp_path / 'plan.toml').write_text(
+        '[plan]\nautolaunch=false\n[items.a]\ntitle="A"\nkind="build"\nrepo="/r"\n'
+        'oracle="manual"\nengine="claude"\nclaude_config_dir="/home/test/.claude"\n')
+    cfg = Config(engines={'claude': ('claude-acct',)}, budgets={'claude': budgets.CLAUDE_METER})
+    raw = {'claude': {'verdict': 'unknown', 'data': {'admit': None, 'accounts': [
+        {'account': 'claude-tessera', 'admit': None, 'reason': 'no reading'},
+        {'account': 'claude', 'admit': True, 'reason': 'weekly 11%'}]}}}
+    monkeypatch.setattr(budgets, 'refresh', lambda *args, **kwargs: raw)
+    monkeypatch.setattr(budgets, 'read', lambda: raw)
+    tick = watch.tick(tmp_path, cfg, lambda: engine.World(now=lambda: NOW),
+                      oracles_due=False, notify=False, launch=False)
+    assert tick.budget_readings['claude']['verdict'] == 'admit'
+    assert not any('budget unknown' in line for line in tick.attention)
+
+
+def test_inconsistent_claude_probe_remains_held_when_scoped():
+    reading = budgets.probe(budgets.CLAUDE_METER,
+                            lambda argv: (0, json.dumps({'admit': None}), ''))
+    assert budgets.scope_claude(reading, {'claude'})['verdict'] == 'not-now'
+
+
 @pytest.mark.parametrize('rc, admitted', [(0, None), (0, False), (75, True), (2, True)])
 def test_configured_claude_meter_mismatch_cannot_launch(rc, admitted):
     reading = budgets.probe(budgets.CLAUDE_METER,
@@ -352,23 +439,20 @@ def test_configured_claude_meter_mismatch_cannot_launch(rc, admitted):
 def test_board_shows_admit_reason_and_account_spare_when_figure_absent(tmp_path, monkeypatch):
     admit = json.loads((CAPTURES / 'admit-all.json').read_text())
     cfg = Config(budgets={'claude': ('budget', 'admit', '--json', '--all')})
-    plan = parse('[items.a]\ntitle="A"\nkind="build"\nrepo="/r"\noracle="manual"\n', tmp_path / 'plan.toml')
+    plan = parse('[items.a]\ntitle="A"\nkind="build"\nrepo="/r"\noracle="manual"\n'
+                 'claude_config_dir="/home/test/.claude"\n', tmp_path / 'plan.toml')
     monkeypatch.setattr(budgets, 'read', lambda: {'claude': {'verdict': 'admit', 'data': admit}})
     board = render.board(plan, store.read(tmp_path), cfg, NOW)
-    assert 'claude-tessera: weekly' in board
     assert 'claude: weekly' in board
-    assert 'spare at reset 61.1' in board and 'spare at reset 68.9' in board
+    assert 'claude-tessera: weekly' not in board
+    assert 'spare at reset 68.9' in board
     assert 'no reading yet' not in board
 
 
 def test_board_bounds_each_account_and_shows_second_spare(tmp_path, monkeypatch):
     admit = json.loads((CAPTURES / 'admit-all.json').read_text())
     admit['accounts'] = admit['accounts'] * 4
-    cfg = Config(budgets={'claude': ('budget', 'admit', '--json', '--all')})
-    plan = parse('[items.a]\ntitle="A"\nkind="build"\nrepo="/r"\noracle="manual"\n', tmp_path / 'plan.toml')
-    monkeypatch.setattr(budgets, 'read', lambda: {'claude': {'verdict': 'admit', 'data': admit}})
-    line = next(x for x in render.board(plan, store.read(tmp_path), cfg, NOW).splitlines()
-                if x.startswith('budgets:'))
+    line = render._budget_detail({'data': admit})
     assert len(line) < 300 and '+5 accounts' in line
 
 
@@ -386,7 +470,8 @@ def test_unknown_budget_line_uses_reason_and_handles_bad_data():
 def test_pulse_prints_budget_reason_and_spare(tmp_path, monkeypatch, capsys):
     admit = json.loads((CAPTURES / 'admit-all.json').read_text())
     cfg = Config(budgets={'claude': ('budget', 'admit', '--json', '--all')})
-    plan = parse('[items.a]\ntitle="A"\nkind="build"\nrepo="/r"\noracle="manual"\n', tmp_path / 'plan.toml')
+    plan = parse('[items.a]\ntitle="A"\nkind="build"\nrepo="/r"\noracle="manual"\n'
+                 'claude_config_dir="/home/test/.claude"\n', tmp_path / 'plan.toml')
     monkeypatch.setattr(cli, '_load', lambda args: (plan, tmp_path))
     monkeypatch.setattr(cli.config, 'load', lambda: cfg)
     monkeypatch.setattr(cli, 'world', lambda: engine.World(now=lambda: NOW))
@@ -395,7 +480,7 @@ def test_pulse_prints_budget_reason_and_spare(tmp_path, monkeypatch, capsys):
     monkeypatch.setattr(budgets, 'read', lambda: {'claude': {'verdict': 'admit', 'data': admit}})
     cli.cmd_pulse(None)
     text = capsys.readouterr().out
-    assert 'claude-tessera: weekly' in text and 'spare at reset 68.9' in text
+    assert 'claude-tessera: weekly' not in text and 'spare at reset 68.9' in text
 
 
 def test_budget_config_reads_probe_command(tmp_path):

@@ -82,9 +82,11 @@ def summary(plan: Plan, doc: dict[str, Any], cfg: Config, now: dt.datetime) -> d
     attention: list[str] = []
     info: list[str] = []
     saved = budgets.read() if cfg.budgets else {}
-    readings = (saved if saved is not None else
-                {e: {"verdict": "unknown", "why": "could not read budgets.json", "data": {}}
-                 for e in cfg.budgets})
+    readings = engine.plan_budget_readings(
+        plan, doc, cfg,
+        saved if saved is not None else
+        {e: {"verdict": "unknown", "why": "could not read budgets.json", "data": {}}
+         for e in cfg.budgets})
     load = engine.engine_load(plan, doc) if cfg.engine_caps else {}
     pm = doc.get("pm", {})
     if pm.get("registry_loss"):
@@ -178,7 +180,7 @@ def summary(plan: Plan, doc: dict[str, Any], cfg: Config, now: dt.datetime) -> d
         attention.append(f"launches wait, the box is busy: {_short(adm.get('why', ''), 90)}")
     elif adm.get("ok") is None and adm.get("why"):
         attention.append(f"admission unknown, count cap only: {_short(adm['why'], 80)}")
-    for name in cfg.budgets:
+    for name in readings:
         reading = readings.get(name, {})
         if reading.get("verdict", "unknown") == "unknown":
             attention.append(budget_unknown_line(name, reading))
@@ -318,9 +320,9 @@ def board(plan: Plan, doc: dict[str, Any], cfg: Config, now: dt.datetime) -> str
     head = (f"plan {s['plan']} {s['date']}  workers {s['workers'][0]}/{s['workers'][1]}{split}  "
             + " ".join(f"{k} {v}" for k, v in c.items() if v))
     out = [head]
-    if cfg.budgets:
+    if s['budgets']:
         parts = []
-        for name in cfg.budgets:
+        for name in s['budgets']:
             r = s['budgets'].get(name, {})
             suffix = f" — {r['verdict']}" if r.get('verdict') in ('not-now', 'unknown') else ''
             parts.append(f"{name} {_budget_detail(r)}{suffix}")

@@ -732,7 +732,8 @@ def pulse(plan: Plan, plan_dir: Path, cfg: Config, world: World,
         pr_reads = prwatch.read_all(plan, snap, sts, world.oracle_run, str(plan_dir))
 
     idle_proofs = _idle_worker_proofs(plan, snap, world, now)
-    budget_readings = _budget_readings(cfg, world) if cfg.budgets else {}
+    budget_readings = (plan_budget_readings(plan, snap, cfg, _budget_readings(cfg, world))
+                       if cfg.budgets else {})
 
     changes: list[str] = []
     messages: list[tuple[str, str]] = []
@@ -1891,6 +1892,59 @@ def _budget_readings(cfg: Config, world: World, *, force: bool = False,
                            force=force, names=names, locked=locked)
 
 
+def plan_budget_readings(plan: Plan, doc: dict[str, Any], cfg: Config,
+                         readings: dict) -> dict:
+    """Keep only the budgets and Claude accounts unfinished build items may use."""
+    sts = graph.states(plan, doc)
+    wanted: set[str] = set()
+    accounts: dict[str, set[str]] = {}
+    unresolved: set[str] = set()
+    for iid, it in plan.items.items():
+        if it.kind != "build" or sts[iid] in graph.FINAL:
+            continue
+        rec = doc.get("items", {}).get(iid, {})
+        engines = ((rec["engine"],) if sts[iid] in graph.ACTIVE + graph.PARKED
+                   and rec.get("engine") else it.engines)
+        for name in engines:
+            if name not in cfg.budgets or name not in cfg.engines:
+                continue
+            wanted.add(name)
+            if cfg.budgets[name] != budgets.CLAUDE_METER:
+                continue
+            launcher = cfg.engines[name][0] if cfg.engines[name] else ""
+            worktree = rec.get("worktree") or f"{it.repo.rstrip('/')}/.worktrees/{it.topic}"
+            account = (rec.get("claude_config_dir") if sts[iid] in graph.ACTIVE + graph.PARKED
+                       else "")
+            if not account:
+                try:
+                    account = _worker_config_dir(plan, doc, it, worktree,
+                                                 Path(launcher).name == "claude-acct")
+                except EngineError:
+                    account = None
+            if account is None:
+                unresolved.add(name)
+                continue
+            label = Path(account or deps_mod.config_dir()).expanduser().name.lstrip(".")
+            if label:
+                accounts.setdefault(name, set()).add(label)
+            else:
+                unresolved.add(name)
+    scoped = {}
+    for name in cfg.budgets:
+        if name not in wanted:
+            continue
+        reading = readings.get(name, {"verdict": "unknown", "data": {},
+                                      "why": "no budget reading yet"})
+        if cfg.budgets[name] == budgets.CLAUDE_METER:
+            scoped[name] = ({"verdict": "unknown", "data": {"reason":
+                              "could not identify a worker's Claude account"}}
+                            if name in unresolved else
+                            budgets.scope_claude(reading, accounts.get(name, set())))
+        else:
+            scoped[name] = reading
+    return scoped
+
+
 def _choose(it: Item, cfg: Config, load: dict[str, int], readings: dict) -> tuple[str | None, str]:
     return budgets.choice(it.engines, cfg, load, readings)
 
@@ -1988,7 +2042,8 @@ def prepare(plan: Plan, plan_dir: Path, cfg: Config, world: World, ids: list[str
             raise BusyError(f"the box is busy, so launches wait: {why}")
     names = tuple(dict.fromkeys(e for iid in ids if iid in plan.items
                                 for e in plan.items[iid].engines))
-    readings = _budget_readings(cfg, world, names=names) if not relaunch else {}
+    readings = (plan_budget_readings(plan, doc, cfg, _budget_readings(cfg, world, names=names))
+                if not relaunch else {})
     load = engine_load(plan, doc)
     out = []
     for iid in ids:
@@ -2184,7 +2239,9 @@ def ready_to_fill(plan: Plan, plan_dir: Path, cfg: Config,
         ok, _why = admit(cfg, world)
         if ok is False:
             return []
-    readings = _budget_readings(cfg, world) if world is not None and cfg.budgets else (budgets.read() or {})
+    raw = (_budget_readings(cfg, world) if world is not None and cfg.budgets else
+           (budgets.read() or {}))
+    readings = plan_budget_readings(plan, doc, cfg, raw)
     usable = []
     for iid in ready:
         it = plan.items[iid]
@@ -2247,8 +2304,10 @@ def commit_launch(plan: Plan, plan_dir: Path, cfg: Config, world: World,
         engine = ln.engine if not ln.resume else (doc.get("items", {}).get(ln.item, {}).get("engine")
                                                   or ln.engine)
         if not ln.resume or was_parked or gated:
-            readings = _budget_readings(cfg, world, force=True, names=plan.items[ln.item].engines,
-                                        locked=True)
+            readings = plan_budget_readings(
+                plan, doc, cfg,
+                _budget_readings(cfg, world, force=True, names=plan.items[ln.item].engines,
+                                 locked=True))
             chosen, why = (budgets.choice((engine,), cfg, engine_load(plan, doc), readings)
                            if was_parked or gated else
                            _choose(plan.items[ln.item], cfg, engine_load(plan, doc), readings))

@@ -466,7 +466,9 @@ def cycle(ref: str | None, cfg: config.Config, base_world: Callable[[], engine.W
                 rec = doc['items'].get(iid, {})
                 selected = (rec.get('engine') if parked else
                             engine._choose(plan.items[iid], cfg, engine.engine_load(plan, doc),
-                                           engine._budget_readings(cfg, w) if cfg.budgets else {})[0])
+                                           engine.plan_budget_readings(
+                                               plan, doc, cfg, engine._budget_readings(cfg, w))
+                                           if cfg.budgets else {})[0])
                 if cfg.budgets and selected in launched_engines:
                     continue
                 since = engine._parse(rec.get('parked', {}).get('at', '') if parked else

@@ -130,3 +130,37 @@ def choice(names: tuple[str, ...], cfg, load: dict[str, int], readings: dict) ->
             unknown = name
         causes.append(f"{name}: {verdict}")
     return (unknown, "budget unknown") if unknown else (None, "; ".join(causes))
+
+
+def scope_claude(reading: dict, accounts: set[str]) -> dict:
+    """Project the all-account Claude meter onto the accounts this plan may spend."""
+    data = reading.get("data", {})
+    rows = data.get("accounts") if isinstance(data, dict) else None
+    if not isinstance(rows, list):
+        if reading.get("verdict") == "not-now":
+            return reading  # a probe-level safety hold cannot be assigned to an account
+        return {"verdict": "unknown", "data": {"reason": "Claude account readings unavailable"}}
+    found = {row["account"]: row for row in rows
+             if isinstance(row, dict) and isinstance(row.get("account"), str)}
+    selected = [found.get(name, {"account": name, "admit": None,
+                                  "reason": "no current weekly reading"})
+                for name in sorted(accounts)]
+    answers = [row.get("admit") for row in selected]
+    verdict = ("not-now" if any(answer is False for answer in answers) else
+               "unknown" if any(answer is not True for answer in answers) else "admit")
+    scoped = {key: value for key, value in data.items()
+              if key not in ("figure", "used_pct", "resets_at", "spare_at_reset",
+                             "more_workers", "until", "reason", "admit", "accounts")}
+    scoped["accounts"] = selected
+    scoped["admit"] = True if verdict == "admit" else False if verdict == "not-now" else None
+    scoped["reason"] = "; ".join(f"{row['account']}: {row.get('reason') or 'no reading yet'}"
+                                   for row in selected)
+    used = [row.get("used_pct") for row in selected
+            if isinstance(row.get("used_pct"), (int, float))]
+    if used:
+        scoped["used_pct"] = max(used)
+    resets = [row.get("resets_at") for row in selected
+              if isinstance(row.get("resets_at"), str) and row.get("resets_at")]
+    if resets:
+        scoped["resets_at"] = min(resets)
+    return {**reading, "verdict": verdict, "data": scoped}
