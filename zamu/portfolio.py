@@ -498,7 +498,9 @@ def snapshot(cfg: Config, world: World, *, claude_projects: Path | None = None,
                 row = {"id": f"{plan.name}/{iid}", "ask": ask, "text": text,
                        "unblocks": _descendants(plan, sts, iid), "window": destination}
                 if target:
-                    row["on"] = ("the PM" if target.get("kind") == "pm" else target.get("value", "?"))
+                    row["on"] = ("the PM" if target.get("kind") == "pm" else
+                                 ", ".join(target["values"]) if target.get("kind") == "asks" else
+                                 target.get("value", "?"))
                     peer_waits.append(row)
                 else:
                     waits.append(row)

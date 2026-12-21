@@ -49,6 +49,9 @@ class Coord:
     def live_target(self, repo, target):
         return True
 
+    def open_asks(self, repo):
+        return None  # this fixture cannot inspect the ask queue
+
 
 def world(calls, coord=None, *, reporter=False, extra=False):
     def run(argv):

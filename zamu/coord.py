@@ -6,9 +6,10 @@ that hold a different claude than the one recorded -- and a second copy would dr
 first the day either changed. So a worker is live iff session-coord's own board, which sweeps
 stale records by that logic, still lists its session id.
 
-Everything here goes through the `session-coord` command, never its Python, because the two
-plugins are installed and upgraded separately. Each call can fail, and every failure is
-reported as *could not look* (None), never as an empty answer.
+Session liveness and mail go through the `session-coord` command, never its Python, because
+the two plugins are installed and upgraded separately. Ask state is read from tagged's repo
+queue and the older session-coord queue. Each call can fail, and every failure is reported as
+*could not look* (None), never as an empty answer.
 
 Worker mail is filed without a ring. zamu owns its worker doorbell budget and retries in
 `engine.doorbell_pass`, because session-coord's unread-count suppression can hide an unrung
@@ -175,17 +176,39 @@ class Coord:
         return set(first[5:].split())
 
     def open_asks(self, repo: str) -> set[str] | None:
-        """Tags in the printed queue; None if the queue could not be read."""
-        r = self._call(["ask", "list", "--repo", repo])
+        """Open A/Q items in tagged and the older session-coord queue; None on a failed read."""
+        try:
+            r = self.run(["tagged", "list", "--repo", repo, "--scope", "repo", "--json"])
+        except (OSError, subprocess.TimeoutExpired):
+            return None
         if r is None or r[0] != 0:
             return None
-        out = r[1].strip()
+        try:
+            rows = json.loads(r[1])
+        except (ValueError, TypeError):
+            return None
+        if not isinstance(rows, list) or any(not isinstance(row, dict) for row in rows):
+            return None
+        tags = set()
+        for row in rows:
+            kind, state = row.get("kind"), row.get("state")
+            ident = row.get("id")
+            if (not isinstance(kind, str) or not isinstance(ident, str) or
+                    not re.fullmatch(r"[A-Z0-9]+", ident) or
+                    state not in ("open", "acknowledged", "dispositioned", "dissolved")):
+                return None
+            if kind in ("A", "Q") and state in ("open", "acknowledged"):
+                tags.add(f"{kind}-{ident}")
+        legacy = self._call(["ask", "list", "--repo", repo])
+        if legacy is None or legacy[0] != 0:
+            return None
+        out = legacy[1].strip()
         if out == "No open asks.":
-            return set()
+            return tags
         if not out.startswith("Open asks, in the order they have to happen."):
             return None
-        tags = set(re.findall(r"^  \[[AQ]\] ([AQ]-[A-Z0-9]+)(?:\s|$)", out, re.M))
-        return tags if tags else None
+        old = set(re.findall(r"^  \[[AQ]\] ([AQ]-[A-Z0-9]+)(?:\s|$)", out, re.M))
+        return tags | old if old else None
 
     def merge_locked(self, repo: str) -> bool | None:
         """Conservatively regard any held merge lock as protecting this worker."""

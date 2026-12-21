@@ -59,6 +59,21 @@ def key(line: str) -> str:
     return DIGITS.sub("#", line)
 
 
+def _attention_key(line: str, doc: dict[str, Any], seen: set[str]) -> str:
+    """Keep an unreadable trust pane in the same idle episode as its known dialog."""
+    iid, sep, _ = line.partition(": pane quiet ")
+    if not sep:
+        iid, sep, _ = line.partition(": no report for ")
+    if sep:
+        rec = doc.get("items", {}).get(iid, {})
+        if rec.get("trust_dialog") and rec.get("pane"):
+            trust = key(f"{iid}: trust dialog in pane {rec['pane']}; "
+                        "Claude Code is waiting for folder trust")
+            if trust in seen:
+                return trust
+    return key(line)
+
+
 def _report_wait(line: str, doc: dict[str, Any]) -> bool:
     """The report notice has already delivered this waiting line to the PM."""
     iid, sep, rest = line.partition(": waiting on ")
@@ -255,7 +270,7 @@ def finish_tick(t: Tick, plan, plan_dir: Path, cfg: config.Config,
         lines = render.summary(plan, doc, cfg, now)["attention"]
         watch_state = doc.setdefault("watch", {})
         seen = set(watch_state.get("notified", []))
-        current = {key(a): a for a in lines
+        current = {_attention_key(a, doc, seen): a for a in lines
                    if not a.startswith(BUSY_LINE) and " budget unknown: " not in a
                    and not _report_wait(a, doc)
                    and not a.startswith("budget escalation failed:")

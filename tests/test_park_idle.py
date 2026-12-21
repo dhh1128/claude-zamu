@@ -261,6 +261,8 @@ def test_codex_rollout_id_is_required_and_resume_command_uses_it(tmp_path, monke
 
 def test_coord_distinguishes_unreadable_asks_and_merge_lock(tmp_path):
     def run(argv):
+        if argv[0:2] == ["tagged", "list"]:
+            return 0, '[{"kind":"Q","id":"1234","state":"open"}]', ""
         if argv[1:3] == ["ask", "list"]:
             return 0, "Open asks, in the order they have to happen.\n  [Q] Q-1234  text\n", ""
         return 0, "merge: held by CI merger", ""

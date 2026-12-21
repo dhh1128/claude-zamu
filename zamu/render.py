@@ -109,7 +109,8 @@ def summary(plan: Plan, doc: dict[str, Any], cfg: Config, now: dt.datetime) -> d
             attention.append(_short(bell["attention"], 220))
     for iid in plan.items:
         r = recs.get(iid, {})
-        if sts[iid] in graph.ACTIVE and r.get("worker") == "dead":
+        retired = doc.get("workers", {}).get(r.get("wid", ""), {}).get("worker") == "retired"
+        if sts[iid] in graph.ACTIVE and r.get("worker") == "dead" and not retired:
             attention.append(f"{iid}: worker gone, last \"{_short(r.get('last_line', ''), 50)}\" "
                              f"-> `zamu launch --relaunch {iid}` or `zamu mark {iid} reset`")
         if r.get("stuck") and sts[iid] not in graph.FINAL + graph.PARKED:
@@ -118,13 +119,16 @@ def summary(plan: Plan, doc: dict[str, Any], cfg: Config, now: dt.datetime) -> d
         if r.get("waiting") and sts[iid] not in graph.FINAL + graph.PARKED:
             who = ("the PM" if target.get("kind") == "pm" else
                    f"ask {target['value']}" if target.get("kind") == "ask" else
+                   "asks " + ", ".join(target["values"]) if target.get("kind") == "asks" else
                    target.get("value", "the user"))
             attention.append(f"{iid}: waiting on {who}, \"{_short(r['waiting'])}\"")
         if r.get("waiting") and target.get("changed") and sts[iid] not in graph.FINAL:
             if target["kind"] == "file":
                 attention.append(f"{iid}: {target['value']} changed since it reported waiting on it; tell it to resume")
-            elif target["kind"] == "ask":
-                attention.append(f"{iid}: ask {target['value']} closed since it reported waiting on it; tell it to resume")
+            elif target["kind"] in ("ask", "asks"):
+                attention.append(target.get("change_line") or
+                                 f"{iid}: ask {target.get('value', ', '.join(target.get('values', [])))} "
+                                 "closed since it reported waiting on it; tell it to resume")
         if r.get("claimed_done") and sts[iid] == "review":
             attention.append(f"{iid}: claims done; oracle says {_short(r.get('oracle', {}).get('detail', 'manual'), 60)}")
         if r.get("ask_error"):
@@ -185,7 +189,13 @@ def summary(plan: Plan, doc: dict[str, Any], cfg: Config, now: dt.datetime) -> d
     if episode.get('error'):
         attention.append(f"budget escalation failed: {_short(episode['error'], 80)}")
     for iid in engine.stalled(plan, doc, cfg, now):
-        attention.append(f"{iid}: no report for {_ago(recs[iid]['last_report'], now)}")
+        rec = recs[iid]
+        trust = rec.get("trust_dialog") and not rec.get("trust_dialog_unreadable") and rec.get("pane")
+        quiet = (rec.get("pane") and rec.get("worker") != "dead" and
+                 not rec.get("pane_shells_running") and rec.get("pane_activity") is not None and
+                 (now.timestamp() - rec["pane_activity"]) / 60 >= cfg.pane_quiet_minutes)
+        if not (trust or quiet):
+            attention.append(f"{iid}: no report for {_ago(rec['last_report'], now)}")
     for iid in plan.items:
         r = recs.get(iid, {})
         if r.get("stale") and sts[iid] == "done":

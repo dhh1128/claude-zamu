@@ -175,14 +175,21 @@ def _wait_target(raw: str, cwd: str, repo: str, world: World) -> dict[str, Any]:
     if value == "pm":
         if not (explicit_file or explicit_ask):
             return {"kind": "pm", "value": "pm"}
-    if explicit_ask and not re.fullmatch(r"[AQ]-[A-Z0-9]+", value):
+    ask_values = re.split(r"[\s,]+", value.strip())
+    asks_named = bool(ask_values) and all(re.fullmatch(r"[AQ]-[A-Z0-9]+", v)
+                                               for v in ask_values)
+    if explicit_ask and not asks_named:
         raise EngineError("--on ask: needs an A- or Q- id")
-    if explicit_ask or (not explicit_file and re.fullmatch(r"[AQ]-[A-Z0-9]+", value)):
+    if explicit_ask or (not explicit_file and asks_named):
         if not repo:
-            raise EngineError("an ask target needs the item's repo for session-coord")
+            raise EngineError("an ask target needs the item's repo for tagged and session-coord")
         opened = world.coord.open_asks(repo)
-        return {"kind": "ask", "value": value,
-                "observed_open": None if opened is None else value in opened}
+        ids = list(dict.fromkeys(ask_values))
+        if len(ids) == 1:
+            return {"kind": "ask", "value": ids[0],
+                    "observed_open": None if opened is None else ids[0] in opened}
+        return {"kind": "asks", "values": ids,
+                "observed_open": None if opened is None else sorted(set(ids) & opened)}
     path = Path(value).expanduser()
     if value and (explicit_file or path.is_absolute() or "/" in value or value.startswith(".") or path.suffix or
                   (Path(cwd) / path).exists()):
@@ -199,6 +206,34 @@ def _rec(doc: dict[str, Any], iid: str) -> dict[str, Any]:
 
 
 ASK_IDS = re.compile(r"\b[AQ]-[A-Z0-9]+\b")
+
+
+def _ask_target_ids(target: dict[str, Any]) -> list[str]:
+    if target.get("kind") == "ask":
+        return [target["value"]]
+    if target.get("kind") == "asks":
+        return target["values"]
+    return []
+
+
+def _ask_target_seen(target: dict[str, Any]) -> set[str]:
+    seen = target.get("observed_open")
+    if target.get("kind") == "ask":
+        return {target["value"]} if seen else set()
+    return set(seen or [])
+
+
+def _inferred_ask_target(line: str, repo: str, world: World) -> dict[str, Any] | None:
+    """Treat every ask ID in a waiting line as its target only when all are open."""
+    named = list(dict.fromkeys(ASK_IDS.findall(line)))
+    if not named or not repo:
+        return None
+    opened = world.coord.open_asks(repo)
+    if opened is None or not set(named) <= opened:
+        return None
+    return ({"kind": "ask", "value": named[0], "observed_open": True}
+            if len(named) == 1 else
+            {"kind": "asks", "values": named, "observed_open": named})
 
 
 def _pane_tree(world: World, pane: str,
@@ -509,12 +544,21 @@ def pulse(plan: Plan, plan_dir: Path, cfg: Config, world: World,
     snap = store.read(plan_dir)
     worktree_proofs = _pending_worktree_proofs(snap, world)
     sts = graph.states(plan, snap)
+    prior_wait_targets = {}
+    for iid, it in plan.items.items():
+        rec = snap["items"].get(iid, {})
+        if sts[iid] not in graph.ACTIVE + graph.PARKED or not rec.get("waiting") or rec.get("wait_target"):
+            continue
+        target = _inferred_ask_target(rec["waiting"], it.repo, world)
+        if target:
+            prior_wait_targets[iid] = (rec["waiting"], rec.get("last_report"), target)
     admit_reading = (plan_admit(plan, plan_dir, world)
                      if plan.autolaunch and plan.admit and graph.launchable(plan, sts)
                      else None)
 
     file_reports: dict[str, tuple[str, str, int, list[int] | None, str, ReportRead | None,
-                                  list[tuple[int, str, tuple | None, oracles.Verdict | None]]]] = {}
+                                  list[tuple[int, str, tuple | None, oracles.Verdict | None,
+                                             dict[str, Any] | None]]]] = {}
     for iid, it in plan.items.items():
         rec = snap["items"].get(iid, {})
         if sts[iid] not in graph.ACTIVE or not rec.get("worktree"):
@@ -533,7 +577,9 @@ def pulse(plan: Plan, plan_dir: Path, cfg: Config, world: World,
             if parsed and parsed[1] == "done" and it.oracle and not oracles.is_manual(it.oracle):
                 cwd = it.repo if it.repo and Path(it.repo).is_dir() else str(plan_dir)
                 verdict = oracles.check(it.oracle, cwd, world.oracle_run)
-            pending.append((end, raw, parsed, verdict))
+            target = (_inferred_ask_target(parsed[2], it.repo, world)
+                      if parsed and parsed[1] == "waiting" else None)
+            pending.append((end, raw, parsed, verdict, target))
         file_reports[iid] = rec["worktree"], path_str, offset, old_id, old_digest, read, pending
 
     verdicts: dict[str, oracles.Verdict] = {}
@@ -588,7 +634,7 @@ def pulse(plan: Plan, plan_dir: Path, cfg: Config, world: World,
         kind = target.get("kind")
         if kind == "file":
             reading = _file_fingerprint(target["value"])
-        elif kind == "ask" and it.repo:
+        elif kind in ("ask", "asks") and it.repo:
             if it.repo not in ask_queues:
                 ask_queues[it.repo] = world.coord.open_asks(it.repo)
             reading = ask_queues[it.repo]
@@ -621,6 +667,12 @@ def pulse(plan: Plan, plan_dir: Path, cfg: Config, world: World,
         if plan.source_hash is not None and _plan_current(plan) is not True:
             return {"changes": [], "rounds": [], "budget_readings": {}, "plan_changed": True}
         _promote_pending_worktrees(doc, worktree_proofs)
+        for iid, (line, last, target) in prior_wait_targets.items():
+            rec = _rec(doc, iid)
+            if (graph.states(plan, doc)[iid] in graph.ACTIVE + graph.PARKED and
+                    rec.get("waiting") == line and rec.get("last_report") == last and
+                    not rec.get("wait_target")):
+                rec["wait_target"] = target
         for iid, (worktree, path, start, old_id, old_digest, read, pending) in file_reports.items():
             rec = _rec(doc, iid)
             if (graph.states(plan, doc)[iid] not in graph.ACTIVE or
@@ -646,7 +698,7 @@ def pulse(plan: Plan, plan_dir: Path, cfg: Config, world: World,
                 consumed = 0
                 rec["report_offset"] = consumed
                 _event(plan_dir, now, iid, "report_file_restart", path=path)
-            for end, raw, parsed, verdict in pending:
+            for end, raw, parsed, verdict, target in pending:
                 if parsed is None:
                     reason = f"{path}: malformed report at byte {consumed}: {raw[:100]!r}"
                     rec.setdefault("report_file_errors", []).append(reason)
@@ -660,7 +712,7 @@ def pulse(plan: Plan, plan_dir: Path, cfg: Config, world: World,
                         break  # keep this report line for a later pulse
                     rec.pop("discovery_read_error", None)
                     outcome = _apply_report(plan, plan_dir, doc, iid, state, line, when, verdict,
-                                            world=world)
+                                            target=target, world=world)
                     changes.append(f"{outcome}: {line}" if state in ("review", "done") + FLAGS
                                    else outcome)
                     if state in ("review", "done") + FLAGS:
@@ -675,19 +727,23 @@ def pulse(plan: Plan, plan_dir: Path, cfg: Config, world: World,
                     rec.get("wait_target") != old or not rec.get("waiting") or reading is None):
                 continue
             target = rec["wait_target"]
-            value = target["value"]
             if target["kind"] == "file":
+                value = target["value"]
                 moved = reading != target["fingerprint"]
                 line = f"{iid}: {value} changed since it reported waiting on it; tell it to resume"
             else:
-                if value in reading:
-                    target["observed_open"] = True
-                elif target.get("observed_open") is None:
-                    target["observed_open"] = False
-                moved = bool(target["observed_open"] and value not in reading)
-                line = f"{iid}: ask {value} closed since it reported waiting on it; tell it to resume"
+                ids = _ask_target_ids(target)
+                seen = _ask_target_seen(target)
+                closed = sorted(seen - reading)
+                seen.update(set(ids) & reading)
+                target["observed_open"] = ids[0] in seen if target["kind"] == "ask" else sorted(seen)
+                moved = bool(closed)
+                value = ", ".join(closed)
+                line = (f"{iid}: ask{'s' if len(closed) > 1 else ''} {value} closed since it "
+                        "reported waiting on it; tell it to resume")
             if moved:
                 target["changed"] = True
+                target["change_line"] = line
                 changes.append(line)
                 _event(plan_dir, now, iid, "wait_target_changed", target=value)
         for iid, v in verdicts.items():
@@ -709,6 +765,8 @@ def pulse(plan: Plan, plan_dir: Path, cfg: Config, world: World,
             rec = doc["items"].get(iid, {})
             if sts[iid] not in graph.ACTIVE or not (rec.get("session") or rec.get("pane")
                                                     or rec.get("wid")):
+                continue
+            if doc.get("workers", {}).get(rec.get("wid", ""), {}).get("worker") == "retired":
                 continue
             worker = _liveness(rec, live_by_repo.get(it.repo) if rec.get("session") else None,
                                world, now, grace)
@@ -866,12 +924,14 @@ def wait_rounds(plan: Plan, plan_dir: Path, world: World) -> list[str]:
         iid = w["item"]
         rec = snap["items"][iid]
         target = rec.get("wait_target", {})
-        if w["state"] == "waiting" and target.get("kind") == "ask":
+        if w["state"] == "waiting" and _ask_target_ids(target):
+            if target.get("changed"):
+                continue  # target-change attention is already owed to the PM
             repo = plan.items[iid].repo
             if repo not in ask_queues:
                 ask_queues[repo] = world.coord.open_asks(repo)
             opened = ask_queues[repo]
-            if opened is not None and target.get("value") in opened:
+            if opened is not None and set(_ask_target_ids(target)) <= opened:
                 continue
         r = rec.get("round", {})
         if r.get("since") == _iso(w["since"]) and r.get("state") == w["state"]:
@@ -900,9 +960,11 @@ def wait_rounds(plan: Plan, plan_dir: Path, world: World) -> list[str]:
                 continue
             rec = doc["items"][iid]
             target = rec.get("wait_target", {})
-            if w["state"] == "waiting" and target.get("kind") == "ask":
+            if w["state"] == "waiting" and _ask_target_ids(target):
+                if target.get("changed"):
+                    continue
                 opened = ask_queues.get(plan.items[iid].repo)
-                if opened is not None and target.get("value") in opened:
+                if opened is not None and set(_ask_target_ids(target)) <= opened:
                     continue
             old = rec.get("round", {})
             same = old.get("since") == _iso(w["since"]) and old.get("state") == w["state"]
@@ -1618,7 +1680,7 @@ def _busy(items: dict[str, Any], states: dict[str, str] | None = None) -> set[st
     for iid, rec in items.items():
         st = states.get(iid) if states is not None else rec.get("state")
         if (st in graph.ACTIVE and (rec.get("session") or rec.get("pane") or rec.get("wid"))
-                and rec.get("worker") != "dead"):
+                and rec.get("worker") not in ("dead", "retired")):
             busy.add(rec.get("wid") or iid)
     return busy
 
@@ -1633,7 +1695,7 @@ def engine_load(plan: Plan, doc: dict[str, Any]) -> dict[str, int]:
         for iid, rec in items.items():
             if (rec.get("state") in graph.ACTIVE and (rec.get("session") or rec.get("pane")
                                                        or rec.get("wid"))
-                    and rec.get("worker") != "dead"):
+                    and rec.get("worker") not in ("dead", "retired")):
                 w = rec.get("wid") or iid
                 if w not in seen:
                     seen.add(w)
@@ -2146,8 +2208,11 @@ def commit_launch(plan: Plan, plan_dir: Path, cfg: Config, world: World,
             rec.pop("parked", None)
             rec.pop("park_sample", None)
             _clear_flags(rec)
-        _register_worker(doc, rec["wid"], engine, rec.get("session", ""), rec["pane"],
-                         ln.worktree, ln.item, ours=True, token=ln.token)
+        registered = _register_worker(doc, rec["wid"], engine, rec.get("session", ""), rec["pane"],
+                                      ln.worktree, ln.item, ours=True, token=ln.token)
+        if registered.get("worker") == "retired":
+            registered["worker"] = "starting"
+            registered.pop("retired_at", None)
         rec["last_line"] = "relaunched" if ln.resume else "launched"
         if not ((ln.resume or was_parked) and rec.get("deps_base")):
             rec.pop("deps_told", None)
@@ -2265,7 +2330,7 @@ def worker_park(plan: Plan, plan_dir: Path, world: World, wid: str) -> str:
 
 def worker_retire(plan: Plan, plan_dir: Path, world: World, wid: str,
                   keep_worktree: bool = False) -> str:
-    """Close an idle worker's pane; remove its clean linked tree unless told to keep it."""
+    """Close a worker's pane, including a named ask wait when its tree is kept."""
     def run(argv: list[str]) -> tuple[int, str, str]:
         try:
             return world.run(argv)
@@ -2281,7 +2346,15 @@ def worker_retire(plan: Plan, plan_dir: Path, world: World, wid: str,
         sts = graph.states(plan, doc)
         active = [i for i in worker.get("items", []) if sts.get(i) in graph.ACTIVE + graph.PARKED]
         if active:
-            raise EngineError(f"worker {wid} has active item(s) {', '.join(active)}; finish them first.")
+            named_waits = all((rec := doc.get("items", {}).get(i, {})).get("waiting") and
+                              _ask_target_ids(rec.get("wait_target", {})) and
+                              not rec["wait_target"].get("changed")
+                              for i in active)
+            if not named_waits:
+                raise EngineError(f"worker {wid} has active item(s) {', '.join(active)}; finish them first.")
+            if not keep_worktree:
+                raise EngineError(f"worker {wid} waits on named asks; retire with --keep-worktree "
+                                  "so its work survives the wait.")
         return worker
 
     def checked_tree(doc: dict[str, Any], tree: str, repo: str) -> str:
@@ -2444,6 +2517,11 @@ def worker_retire(plan: Plan, plan_dir: Path, world: World, wid: str,
         w["worker"] = "retired"
         w.pop("registry_loss", None)
         w["retired_at"] = _iso(world.now())
+        for iid in w.get("items", []):
+            rec = doc.get("items", {}).get(iid, {})
+            if graph.states(plan, doc).get(iid) in graph.ACTIVE and rec.get("waiting") and \
+                    _ask_target_ids(rec.get("wait_target", {})):
+                rec["worker"] = "dead"  # release its slot; retain conversation evidence if any
         _event(plan_dir, world.now(), "", "worker-retire", wid=wid, pane=pane, worktree=tree,
                keep_worktree=keep_worktree)
     actions = (["window closed"] if window_closed else [])
@@ -3065,6 +3143,8 @@ def report(plan: Plan, plan_dir: Path, world: World, iid: str, state: str, line:
     now = world.now()
     worktree_proofs = _pending_worktree_proofs(store.read(plan_dir), world)
     target = _wait_target(on, world.cwd(), it.repo, world) if on else None
+    if state == "waiting" and not on:
+        target = _inferred_ask_target(line, it.repo, world)
     verdict = None
     if state == "done" and it.oracle and not oracles.is_manual(it.oracle):
         cwd = it.repo if it.repo and Path(it.repo).is_dir() else str(plan_dir)
