@@ -1931,8 +1931,9 @@ def prepare(plan: Plan, plan_dir: Path, cfg: Config, world: World, ids: list[str
         spec = (ModelSpec(rec.get("model", ""), rec.get("reasoning_effort", ""))
                 if relaunch or parked else
                 cfg.model_for(selected, it.tier, it.model))
-        account = (rec.get("claude_config_dir") if relaunch or parked else "") or _worker_config_dir(
-            plan, doc, it, wt)
+        launcher = cfg.engines[selected][0] if cfg.engines[selected] else ""
+        account = (rec.get("claude_config_dir") if session is not None else "") or _worker_config_dir(
+            plan, doc, it, wt, Path(launcher).name == "claude-acct")
         if account is None:
             raise EngineError(f"could not read {wt}'s Claude account marker")
         out.append(launch_mod.plan_launch(
@@ -3175,18 +3176,23 @@ def attach(plan_dir: Path, world: World, repo: str, target: str, pane: str = "",
     return f"worker reports will message {target} in {repo}"
 
 
-def _worker_config_dir(plan: Plan, doc: dict[str, Any], it: Item, worktree: str) -> str | None:
-    """Resolve a worker's account marker before the launcher chooses its account."""
+def _worker_config_dir(plan: Plan, doc: dict[str, Any], it: Item, worktree: str,
+                       directory_rule: bool = True) -> str | None:
+    """Resolve the worktree's account, following this box's marker and direnv conventions."""
     if it.claude_config_dir:
         return it.claude_config_dir
-    root = Path.home() / "code"
+    home = Path.home()
+    root = home / "code"
     path = Path(worktree)
+    ancestors = []
     while path == root or root in path.parents:
+        ancestors.append(path)
+        path = path.parent
+    for path in ancestors:
         marker = path / ".claude-account"
         try:
             marker.stat()
         except FileNotFoundError:
-            path = path.parent
             continue
         except OSError:
             return None
@@ -3201,9 +3207,45 @@ def _worker_config_dir(plan: Plan, doc: dict[str, Any], it: Item, worktree: str)
             if not account.is_absolute():
                 raise EngineError(f"account marker {marker} needs an absolute config directory")
             return str(account)
-        path = path.parent
-    return (doc.get("pm", {}).get("claude_config_dir") or plan.claude_config_dir
-            or doc.get("deps", {}).get("config_dir") or "")
+    if not directory_rule:
+        return (doc.get("pm", {}).get("claude_config_dir") or plan.claude_config_dir
+                or doc.get("deps", {}).get("config_dir") or "")
+    for path in ancestors:
+        envrc = path / ".envrc"
+        try:
+            envrc.stat()
+        except FileNotFoundError:
+            continue
+        except OSError:
+            return None
+        if not envrc.is_file():
+            continue
+        try:
+            lines = envrc.read_text().splitlines()
+        except OSError:
+            return None
+        for line in lines:
+            if "CLAUDE_CONFIG_DIR" not in line:
+                continue
+            try:
+                parts = shlex.split(line, comments=True)
+            except ValueError:
+                return None
+            if not parts or parts[0] != "export" or len(parts) < 2 or not parts[1].startswith(
+                    "CLAUDE_CONFIG_DIR="):
+                continue
+            if len(parts) != 2:
+                return None
+            value = parts[1].partition("=")[2]
+            if value.startswith("$HOME/"):
+                value = str(home / value[len("$HOME/"):])
+            elif value.startswith("~/"):
+                value = str(home / value[2:])
+            if not Path(value).is_absolute():
+                return None
+            return value
+    personal = home / ".claude-personal"
+    return str(personal if personal.is_dir() else home / ".claude")
 
 
 def prepare_pm(plan: Plan, plan_dir: Path, cfg: Config, world: World, action: str,
@@ -3455,21 +3497,25 @@ def dep_baseline(plan: Plan, plan_dir: Path, world: World, why: str = "pm") -> s
     check reports it once as unreadable.
     """
     now = world.now()
-    with store.transaction(plan_dir) as doc:
-        account = _pm_config_dir(plan, doc)
+    for _ in range(2):
+        account = _pm_config_dir(plan, store.read(plan_dir))
         sources = dep_sources(plan, world, account)
         if sources is None:
             return "tools baseline: could not find the tool sources; nothing recorded"
         snaps = _dep_snaps(sources)
         good = {k: v for k, v in snaps.items() if v is not None}
-        doc["deps"] = {"at": _iso(now), "config_dir": account,
-                       "base": good, "seen": dict(good), "changes": {},
-                       "unreadable": [], "labels": {s.key: s.label for s in sources}}
-        _event(plan_dir, now, "", "deps_baseline", why=why, sources=len(good),
-               unreadable=len(snaps) - len(good))
-    bad = sorted(s.label for s in sources if snaps[s.key] is None)
-    return (f"tools baseline: {len(good)} sources recorded"
-            + (f"; unreadable: {', '.join(bad)}" if bad else ""))
+        with store.transaction(plan_dir) as doc:
+            if _pm_config_dir(plan, doc) != account:
+                continue  # an attach changed the account while discovery ran
+            doc["deps"] = {"at": _iso(now), "config_dir": account,
+                           "base": good, "seen": dict(good), "changes": {},
+                           "unreadable": [], "labels": {s.key: s.label for s in sources}}
+            _event(plan_dir, now, "", "deps_baseline", why=why, sources=len(good),
+                   unreadable=len(snaps) - len(good))
+        bad = sorted(s.label for s in sources if snaps[s.key] is None)
+        return (f"tools baseline: {len(good)} sources recorded"
+                + (f"; unreadable: {', '.join(bad)}" if bad else ""))
+    return "tools baseline: PM account changed during discovery; retry rebaseline"
 
 
 def worker_dep_baseline(plan: Plan, world: World, config_dir: str = "") -> dict[str, Any] | None:
@@ -3505,15 +3551,27 @@ def dep_pass(plan: Plan, plan_dir: Path, world: World) -> tuple[list[str], list[
     Live workers are told, once, about a changed skill their current step uses.
     """
     snap = store.read(plan_dir)
+    dd = snap.get("deps")
     account = _pm_config_dir(plan, snap)
-    baseline_account = (snap.get("deps") or {}).get("config_dir")
-    if baseline_account and baseline_account != account:
-        return [], []  # attach and its baseline have not completed as one transaction
+    baseline_account = (dd or {}).get("config_dir")
+    if dd and (not baseline_account or baseline_account != account):
+        detail = (f"PM account baseline is unknown; run `zamu pm rebaseline {plan.name}`"
+                  if not baseline_account else
+                  f"PM account differs from tools baseline ({baseline_account} -> {account}); "
+                  f"run `zamu pm rebaseline {plan.name}`")
+        with store.transaction(plan_dir) as doc:
+            live = doc.get("deps")
+            if (live and live.get("at") == dd.get("at") and
+                    live.get("config_dir") == baseline_account and
+                    live.get("account_notice") != detail):
+                live["account_notice"] = detail
+                _event(plan_dir, world.now(), "", "deps_account", line=detail)
+                return [f"tools: {detail}"], []
+        return [], []
     sources = dep_sources(plan, world, account)
     if sources is None:
         return [], []
     snaps = _dep_snaps(sources)
-    dd = snap.get("deps")
     now = world.now()
     # Lines are kept with the source they are about until the write, so a pass that loses a
     # race drops exactly its own lines, never another source's with the same text.
@@ -3659,6 +3717,8 @@ def dep_pass(plan: Plan, plan_dir: Path, world: World) -> tuple[list[str], list[
 def deps_line(doc: dict[str, Any]) -> str:
     """The board's `tools:` line, or empty when nothing changed since the PM's baseline."""
     dd = doc.get("deps") or {}
+    if dd.get("account_notice"):
+        return dd["account_notice"]
     changes = dd.get("changes") or {}
     unread = dd.get("unreadable") or []
     if not changes and not unread:

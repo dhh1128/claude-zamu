@@ -455,13 +455,49 @@ def test_first_pm_start_uses_the_plans_repo_and_account(tmp_path):
     assert "claude" in ln.steps[0].argv and "claude-acct" not in ln.steps[0].argv
 
 
-def test_worker_account_marker_overrides_the_pm_account(tmp_path):
+def test_worker_account_marker_overrides_the_pm_account(tmp_path, monkeypatch):
     plan, d = plan_at(tmp_path, f'claude_config_dir = "{tmp_path / "pm"}"\n')
-    worktrees = tmp_path / "repo" / ".worktrees"
+    fake_home = tmp_path / "home"
+    monkeypatch.setattr(Path, "home", lambda: fake_home)
+    worktrees = fake_home / "code" / "repo" / ".worktrees"
     worktrees.mkdir(parents=True)
-    (worktrees / ".claude-account").write_text("~/.claude\n")
+    (worktrees / ".claude-account").write_text(str(fake_home / ".claude") + "\n")
     assert engine._worker_config_dir(plan, {}, plan.items["a"],
-                                     str(worktrees / "a")) == str(Path.home() / ".claude")
+                                     str(worktrees / "a")) == str(fake_home / ".claude")
+
+
+def test_worker_without_marker_uses_its_directory_account_not_the_pm_account(tmp_path,
+                                                                               monkeypatch):
+    fake_home = tmp_path / "home"
+    monkeypatch.setattr(Path, "home", lambda: fake_home)
+    repo = fake_home / "code" / "personal" / "app"
+    repo.mkdir(parents=True)
+    plan, _ = plan_at(tmp_path, f'claude_config_dir = "{fake_home / ".claude-tessera"}"\n')
+    assert engine._worker_config_dir(plan, {}, plan.items["a"],
+                                     str(repo / ".worktrees" / "a")) == str(fake_home / ".claude")
+
+
+def test_worker_directory_account_follows_simple_envrc(tmp_path, monkeypatch):
+    fake_home = tmp_path / "home"
+    monkeypatch.setattr(Path, "home", lambda: fake_home)
+    root = fake_home / "code" / "tessera"
+    root.mkdir(parents=True)
+    (root / ".envrc").write_text('export CLAUDE_CONFIG_DIR="$HOME/.claude-tessera"\n')
+    plan, _ = plan_at(tmp_path)
+    assert engine._worker_config_dir(plan, {}, plan.items["a"],
+                                     str(root / "app" / ".worktrees" / "a")) == str(
+                                         fake_home / ".claude-tessera")
+
+
+def test_worker_does_not_guess_an_unsupported_envrc_account(tmp_path, monkeypatch):
+    fake_home = tmp_path / "home"
+    monkeypatch.setattr(Path, "home", lambda: fake_home)
+    root = fake_home / "code" / "special"
+    root.mkdir(parents=True)
+    (root / ".envrc").write_text('export CLAUDE_CONFIG_DIR="$HOME/.claude-special" extra\n')
+    plan, _ = plan_at(tmp_path)
+    assert engine._worker_config_dir(plan, {}, plan.items["a"],
+                                     str(root / "app" / ".worktrees" / "a")) is None
 
 
 def test_worker_launch_uses_its_recorded_account_without_directory_wrapper(tmp_path):
@@ -474,6 +510,21 @@ def test_worker_launch_uses_its_recorded_account_without_directory_wrapper(tmp_p
     assert f"CLAUDE_CONFIG_DIR={account}" in argv
     assert "claude" in argv and "claude-acct" not in argv
     assert ln.claude_config_dir == account
+
+
+def test_relaunch_keeps_the_workers_recorded_account(tmp_path, monkeypatch):
+    old = tmp_path / "original-account"
+    new = tmp_path / "new-account"
+    plan, d = plan_at(tmp_path, f'claude_config_dir = "{new}"\n')
+    with store.transaction(d) as doc:
+        doc["items"]["a"] = {"state": "running", "worker": "dead", "session": "sid",
+                             "engine": "claude", "worktree": "/r/.worktrees/a",
+                             "claude_config_dir": str(old)}
+    monkeypatch.setattr(launch, "worktree_exists", lambda path: True)
+    cfg = config.Config(engines={"claude": ("claude-acct",)})
+    (ln,) = engine.prepare(plan, d, cfg, engine.World(), ["a"], relaunch=True)
+    assert ln.claude_config_dir == str(old)
+    assert f"CLAUDE_CONFIG_DIR={old}" in ln.steps[-1].argv
 
 
 def test_watcher_uses_attached_pm_account_despite_its_own_environment(box, tmp_path, monkeypatch):
@@ -555,6 +606,60 @@ def test_existing_source_not_reported_missing_when_other_root_is_discovered(box,
         doc["deps"]["config_dir"] = str(other)
     wake, _ = engine.dep_pass(plan, d, w)
     assert all("no longer found" not in line for line in wake)
+
+
+def test_account_mismatch_names_rebaseline_once(box, tmp_path):
+    plan, d = plan_at(tmp_path)
+    engine.dep_baseline(plan, d, box.world())
+    with store.transaction(d) as doc:
+        doc["pm"] = {"claude_config_dir": str(tmp_path / "other-account")}
+    (line,), _ = engine.dep_pass(plan, d, box.world())
+    assert "rebaseline" in line and "account" in line
+    assert engine.dep_pass(plan, d, box.world()) == ([], [])
+
+
+def test_baseline_retries_when_pm_account_changes_during_discovery(tmp_path, monkeypatch):
+    plan, d = plan_at(tmp_path)
+    old, new = str(tmp_path / "old"), str(tmp_path / "new")
+    with store.transaction(d) as doc:
+        doc["pm"] = {"claude_config_dir": old}
+    accounts = []
+
+    def discover(_plan, _world, account):
+        accounts.append(account)
+        if len(accounts) == 1:
+            with store.transaction(d) as doc:
+                doc["pm"]["claude_config_dir"] = new
+        return []
+
+    monkeypatch.setattr(engine, "dep_sources", discover)
+    engine.dep_baseline(plan, d, engine.World(now=lambda: T0))
+    assert accounts == [old, new]
+    assert store.read(d)["deps"]["config_dir"] == new
+
+
+def test_watcher_detects_real_pm_change_under_saved_account(box, tmp_path, monkeypatch):
+    plan, d = plan_at(tmp_path)
+    monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(box.cdir))
+    w = engine.World(now=lambda: T0, which=box.which)
+    engine.attach(d, w, "/r", "pm")
+    engine.dep_baseline(plan, d, w)
+    monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(tmp_path / "watcher-account"))
+    commit(box.repo, "claude/CLAUDE.core.md", "core v2", "real account change")
+    wake, _ = engine.dep_pass(plan, d, w)
+    assert len(wake) == 1 and "real account change" in wake[0]
+
+
+def test_legacy_plugin_baseline_asks_for_account_instead_of_claiming_missing(tmp_path):
+    plan, d = plan_at(tmp_path)
+    with store.transaction(d) as doc:
+        doc["deps"] = {"at": T0.isoformat(), "base": {"plugin:p@m": {"sha": "abc"}},
+                       "seen": {"plugin:p@m": {"sha": "abc"}}, "changes": {},
+                       "unreadable": [], "labels": {"plugin:p@m": "p@m"}}
+    wake, _ = engine.dep_pass(plan, d, engine.World(now=lambda: T0, which=lambda name: None))
+    assert len(wake) == 1 and "rebaseline" in wake[0]
+    assert "no longer found" not in wake[0]
+    assert engine.dep_pass(plan, d, engine.World(now=lambda: T0, which=lambda name: None)) == ([], [])
 
 
 # --- the second hostile review ---------------------------------------------------------------
