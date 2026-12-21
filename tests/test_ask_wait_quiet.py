@@ -2,6 +2,7 @@
 
 import datetime as dt
 import json
+from pathlib import Path
 
 import pytest
 
@@ -13,6 +14,7 @@ from test_worker_retire import setup_worker
 
 
 NOW = dt.datetime(2026, 12, 21, 12, tzinfo=dt.timezone.utc)
+FIXTURES = Path(__file__).parent / 'fixtures'
 
 
 class Asks:
@@ -24,6 +26,19 @@ class Asks:
 
     def live_sessions(self, _repo):
         return set()
+
+
+class PMAsks(Asks):
+    def __init__(self, opened):
+        super().__init__(opened)
+        self.messages = []
+
+    def live_target(self, repo, target):
+        return None
+
+    def msg(self, repo, target, message):
+        self.messages.append(message)
+        return True, ''
 
 
 def setup(tmp_path):
@@ -105,22 +120,62 @@ def test_explicit_multi_ask_target_takes_precedence_over_report_text(tmp_path):
     assert store.read(tmp_path)['items']['work']['wait_target']['values'] == ['Q-WVK5', 'Q-ZKMK']
 
 
+def test_mixed_wait_tracks_open_subset_and_reports_already_closed_ask(tmp_path):
+    plan = setup(tmp_path)
+    asks = Asks({'Q-BBBB'})
+    engine.report(plan, tmp_path, world(tmp_path, asks), 'work', 'waiting',
+                  'Q-AAAA answered; still need Q-BBBB from Daniel')
+    target = store.read(tmp_path)['items']['work']['wait_target']
+    assert target['kind'] == 'ask' and target['value'] == 'Q-BBBB'
+    assert target['changed'] and 'Q-AAAA' in target['change_line']
+    assert engine.wait_rounds(plan, tmp_path, world(tmp_path, asks, 31)) == []
+    asks.opened = set()
+    result = engine.pulse(plan, tmp_path, Config(escalate='none'),
+                          world(tmp_path, asks, 32), oracles_due=False)
+    assert result['changes'] == [
+        'work: ask Q-BBBB closed since it reported waiting on it; tell it to resume']
+    assert result['rounds'] == []
+
+
 def test_retired_worker_waiting_on_open_ask_has_no_worker_gone_attention(tmp_path):
     plan = setup(tmp_path)
     with store.transaction(tmp_path) as doc:
         doc.setdefault('workers', {})['work'] = {'worker': 'retired', 'items': ['work']}
-        doc['items']['work'].update(wid='work', worker='dead', session='old-session',
+        doc['items']['work'].update(wid='work', worker='live', session='old-session', pane='%1',
+                                   waiting='Daniel owes A-H656',
+                                   wait_target={'kind': 'ask', 'value': 'A-H656',
+                                                'observed_open': True},
+                                   retired_wait={'line': 'Daniel owes A-H656',
+                                                 'asks': ['A-H656']})
+    asks = Asks({'A-H656'})
+    w = world(tmp_path, asks, 31)
+    w.pane_exists = lambda pane: False
+    w.pane_has_session = lambda pane, sid: False
+    changes = engine.pulse(plan, tmp_path, Config(escalate='none'),
+                           w, oracles_due=False)['changes']
+    assert changes == []
+    doc = store.read(tmp_path)
+    assert doc['items']['work']['worker'] == 'live'
+    assert not any('worker gone' in a for a in render.summary(plan, doc, Config(), NOW)['attention'])
+
+
+def test_crashed_worker_on_open_ask_still_pages(tmp_path):
+    plan = setup(tmp_path)
+    with store.transaction(tmp_path) as doc:
+        doc.setdefault('workers', {})['work'] = {'worker': 'live', 'items': ['work']}
+        doc['items']['work'].update(wid='work', worker='live', session='old-session', pane='%1',
                                    waiting='Daniel owes A-H656',
                                    wait_target={'kind': 'ask', 'value': 'A-H656',
                                                 'observed_open': True})
     asks = Asks({'A-H656'})
-    changes = engine.pulse(plan, tmp_path, Config(escalate='none'),
-                           world(tmp_path, asks, 31), oracles_due=False)['changes']
-    assert changes == []
-    doc = store.read(tmp_path)
-    assert doc['items']['work']['worker'] == 'dead'
-    assert not any('worker gone' in a for a in render.summary(plan, doc, Config(), NOW)['attention'])
-    assert engine.slots(plan, doc, Config())[0] == 0
+    w = world(tmp_path, asks, 31)
+    w.pane_exists = lambda pane: False
+    w.pane_has_session = lambda pane, sid: False
+    changes = engine.pulse(plan, tmp_path, Config(escalate='none'), w,
+                           oracles_due=False)['changes']
+    assert 'work worker gone' in changes
+    assert any('worker gone' in a for a in
+               render.summary(plan, store.read(tmp_path), Config(), NOW)['attention'])
 
 
 def test_open_asks_reads_tagged_repo_state(tmp_path):
@@ -154,7 +209,75 @@ def test_open_asks_does_not_turn_an_unreadable_source_into_an_empty_queue(tmp_pa
             return 0, '[{"kind":"A","id":"H656","state":"open"}]', ''
         return 1, '', 'queue lock unavailable'
 
-    assert Coord(run=broken_legacy).open_asks(str(tmp_path)) is None
+    assert Coord(run=broken_legacy).open_asks(str(tmp_path)) == {'A-H656'}
+
+
+def test_real_ask_queue_captures_parse_with_tagged_as_authority(tmp_path):
+    tagged = (FIXTURES / 'tagged_repo_asks.json').read_text()
+    legacy_open = (FIXTURES / 'session_coord_asks_open.txt').read_text()
+    legacy_empty = (FIXTURES / 'session_coord_asks_empty.txt').read_text()
+    assert json.loads(tagged) and 'Open asks, in the order' in legacy_open
+    assert legacy_empty.strip() == 'No open asks.'
+
+    def run(argv):
+        if argv[0] == 'tagged':
+            return 0, tagged, ''
+        return 0, legacy_open, ''
+
+    assert {'Q-AQRA', 'A-A7M0', 'A-V0N0'} <= Coord(run=run).open_asks(str(tmp_path))
+    assert Coord(run=lambda argv: (0, tagged if argv[0] == 'tagged' else legacy_empty, '')
+                 ).open_asks(str(tmp_path)) == {'Q-AQRA'}
+
+
+def test_unrelated_tagged_row_does_not_poison_ask_read(tmp_path):
+    rows = json.loads((FIXTURES / 'tagged_repo_asks.json').read_text())
+    rows.append({'kind': 'F', 'id': 'UNRELATED', 'state': 'unexpected'})
+
+    def run(argv):
+        return (0, json.dumps(rows) if argv[0] == 'tagged' else 'No open asks.', '')
+
+    assert Coord(run=run).open_asks(str(tmp_path)) == {'Q-AQRA'}
+
+
+def test_unknown_ask_state_keeps_queue_read_unknown(tmp_path):
+    rows = json.loads((FIXTURES / 'tagged_repo_asks.json').read_text())
+    rows[0]['state'] = 'unexpected'
+
+    def run(argv):
+        return (0, json.dumps(rows) if argv[0] == 'tagged' else 'No open asks.', '')
+
+    assert Coord(run=run).open_asks(str(tmp_path)) is None
+
+
+def test_quiet_named_wait_sends_no_pm_message(tmp_path):
+    plan = setup(tmp_path)
+    pm = PMAsks({'Q-WVK5'})
+    with store.transaction(tmp_path) as doc:
+        doc['pm'] = {'repo': str(tmp_path), 'target': 'pm'}
+        doc['items']['work'].update(waiting='Daniel owes Q-WVK5',
+                                   wait_target={'kind': 'ask', 'value': 'Q-WVK5',
+                                                'observed_open': True},
+                                   last_report=engine._iso(NOW - dt.timedelta(hours=10)))
+    w = world(tmp_path, pm, 31)
+    watch.finish_tick(watch.Tick('p'), plan, tmp_path, Config(), w, notify=True)
+    assert pm.messages == []
+
+
+def test_changed_ask_wait_rounds_resume_after_notice_tick(tmp_path):
+    plan = setup(tmp_path)
+    asks = Asks({'Q-WVK5'})
+    engine.report(plan, tmp_path, world(tmp_path, asks), 'work', 'waiting',
+                  'Daniel owes Q-WVK5', on='Q-WVK5')
+    asks.opened = set()
+    first = engine.pulse(plan, tmp_path, Config(escalate='none'),
+                         world(tmp_path, asks, 31), oracles_due=False)
+    assert len(first['changes']) == 1 and first['rounds'] == []
+    later = engine.pulse(plan, tmp_path, Config(escalate='none'),
+                         world(tmp_path, asks, 32), oracles_due=False)
+    assert later['changes'] == [] and later['rounds'] == []
+    retry = engine.pulse(plan, tmp_path, Config(escalate='none'),
+                         world(tmp_path, asks, 62), oracles_due=False)
+    assert retry['changes'] == [] and len(retry['rounds']) == 1
 
 
 def test_one_idle_condition_does_not_page_again_as_no_report(tmp_path):
@@ -191,6 +314,10 @@ def test_retire_named_ask_wait_keeps_tree_and_releases_slot(tmp_path):
     assert doc['items']['a']['worker'] == 'dead'
     assert engine.slots(plan, doc, Config())[0] == 0
     assert not any('worker gone' in a for a in render.summary(plan, doc, Config(), NOW)['attention'])
+    engine.report(plan, tmp_path, w, 'a', 'running', 'starting again')
+    doc = store.read(tmp_path)
+    assert 'retired_wait' not in doc['items']['a']
+    assert any('worker gone' in a for a in render.summary(plan, doc, Config(), NOW)['attention'])
 
 
 def test_unreadable_trust_prompt_does_not_ring_again_as_pane_quiet(tmp_path):
@@ -255,3 +382,23 @@ def test_newly_readable_trust_prompt_is_new_actionable_attention(tmp_path):
         doc['items']['work'].pop('trust_dialog_unreadable')
     watch.finish_tick(watch.Tick('p'), plan, tmp_path, Config(), w, notify=True)
     assert len(pm.messages) == 2 and 'trust dialog' in pm.messages[1]
+
+
+def test_trust_identity_survives_a_tick_with_no_idle_line(tmp_path):
+    plan = setup(tmp_path)
+    pm = PMAsks(set())
+    with store.transaction(tmp_path) as doc:
+        doc['pm'] = {'repo': str(tmp_path), 'target': 'pm'}
+        doc['items']['work'].update(worker='live', pane='%1', trust_dialog=True,
+                                   pane_activity=NOW.timestamp())
+    w = world(tmp_path, pm)
+    watch.finish_tick(watch.Tick('p'), plan, tmp_path, Config(), w, notify=True)
+    assert len(pm.messages) == 1 and 'trust dialog' in pm.messages[0]
+    with store.transaction(tmp_path) as doc:
+        doc['items']['work']['trust_dialog_unreadable'] = True
+    watch.finish_tick(watch.Tick('p'), plan, tmp_path, Config(), w, notify=True)
+    assert len(pm.messages) == 1
+    with store.transaction(tmp_path) as doc:
+        doc['items']['work'].pop('trust_dialog_unreadable')
+    watch.finish_tick(watch.Tick('p'), plan, tmp_path, Config(), w, notify=True)
+    assert len(pm.messages) == 1

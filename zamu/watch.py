@@ -67,11 +67,15 @@ def _attention_key(line: str, doc: dict[str, Any], seen: set[str]) -> str:
     if sep:
         rec = doc.get("items", {}).get(iid, {})
         if rec.get("trust_dialog") and rec.get("pane"):
-            trust = key(f"{iid}: trust dialog in pane {rec['pane']}; "
-                        "Claude Code is waiting for folder trust")
+            trust = _trust_key(iid, rec["pane"])
             if trust in seen:
                 return trust
     return key(line)
+
+
+def _trust_key(iid: str, pane: str) -> str:
+    return key(f"{iid}: trust dialog in pane {pane}; "
+               "Claude Code is waiting for folder trust")
 
 
 def _report_wait(line: str, doc: dict[str, Any]) -> bool:
@@ -275,6 +279,11 @@ def finish_tick(t: Tick, plan, plan_dir: Path, cfg: config.Config,
                    and not _report_wait(a, doc)
                    and not a.startswith("budget escalation failed:")
                    and "waits for engine budget:" not in a}
+        for iid, rec in doc.get("items", {}).items():
+            if rec.get("trust_dialog") and rec.get("pane"):
+                trust = _trust_key(iid, rec["pane"])
+                if trust in seen and trust not in current:
+                    current[trust] = ""  # no new line this tick, but the same prompt may return
         queues = graph.contention(plan, graph.states(plan, doc))
         old_members = watch_state.get("merge_members", {})
         t.attention = []

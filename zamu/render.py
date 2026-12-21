@@ -109,7 +109,7 @@ def summary(plan: Plan, doc: dict[str, Any], cfg: Config, now: dt.datetime) -> d
             attention.append(_short(bell["attention"], 220))
     for iid in plan.items:
         r = recs.get(iid, {})
-        retired = doc.get("workers", {}).get(r.get("wid", ""), {}).get("worker") == "retired"
+        retired = engine.retired_named_wait(doc, r)
         if sts[iid] in graph.ACTIVE and r.get("worker") == "dead" and not retired:
             attention.append(f"{iid}: worker gone, last \"{_short(r.get('last_line', ''), 50)}\" "
                              f"-> `zamu launch --relaunch {iid}` or `zamu mark {iid} reset`")

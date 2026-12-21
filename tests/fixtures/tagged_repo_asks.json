@@ -1,0 +1,19 @@
+[
+  {
+    "ack": "",
+    "anchor": "11.3",
+    "created": "2026-12-01T19:50:11+00:00",
+    "depends_on": [],
+    "disposition": "",
+    "id": "AQRA",
+    "kernel": "Plan zamu-dev is finished: all 32 items are done and every worker is retired. Should its PM, zamu-dev-prj, close (turning autolaunch off, with the next weekly portfolio review starting new items and a fresh PM), or stay open running a portfolio review now on today's 5 feedback entries?",
+    "kind": "Q",
+    "raised_by": "assistant",
+    "repo": "/home/daniel/code/me/claude-zamu",
+    "session_id": "0d88c4f2-2c80-4c6e-baf4-5ea9561fdcb8",
+    "stale_note": "",
+    "state": "open",
+    "touched": "",
+    "window": ""
+  }
+]

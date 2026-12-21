@@ -1,0 +1,5 @@
+Open asks, in the order they have to happen.
+  [Q] a reply from you discharges it.  [A] you have to go and do something outside the chat.
+
+  [A] A-A7M0  The PM for plan zamu-dev is gone; run `zamu pm restart zamu-dev`.
+  [A] A-V0N0  The PM for plan zamu-dev is gone; run `zamu pm restart zamu-dev`.

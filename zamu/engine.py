@@ -150,6 +150,7 @@ def _clear_flags(rec: dict[str, Any]) -> None:
     for f in FLAGS:
         rec.pop(f, None)
     rec.pop("wait_target", None)
+    rec.pop("retired_wait", None)
 
 
 def _file_fingerprint(path: str) -> list[int] | str | None:
@@ -223,17 +224,46 @@ def _ask_target_seen(target: dict[str, Any]) -> set[str]:
     return set(seen or [])
 
 
+def retired_named_wait(doc: dict[str, Any], rec: dict[str, Any]) -> bool:
+    """The item still has the exact named ask wait for which its worker retired."""
+    saved = rec.get("retired_wait", {})
+    target = rec.get("wait_target", {})
+    return bool(saved and doc.get("workers", {}).get(rec.get("wid", ""), {}).get("worker") == "retired"
+                and rec.get("waiting") == saved.get("line")
+                and _ask_target_ids(target) == saved.get("asks")
+                and not target.get("changed"))
+
+
 def _inferred_ask_target(line: str, repo: str, world: World) -> dict[str, Any] | None:
-    """Treat every ask ID in a waiting line as its target only when all are open."""
+    """Track the open named asks; note any that were already closed at observation."""
     named = list(dict.fromkeys(ASK_IDS.findall(line)))
     if not named or not repo:
         return None
     opened = world.coord.open_asks(repo)
-    if opened is None or not set(named) <= opened:
+    if opened is None:
         return None
-    return ({"kind": "ask", "value": named[0], "observed_open": True}
-            if len(named) == 1 else
-            {"kind": "asks", "values": named, "observed_open": named})
+    live = [ident for ident in named if ident in opened]
+    if not live:
+        return None
+    target = ({"kind": "ask", "value": live[0], "observed_open": True}
+              if len(live) == 1 else
+              {"kind": "asks", "values": live, "observed_open": live})
+    closed = [ident for ident in named if ident not in opened]
+    if closed:
+        target["initial_closed"] = closed
+        target["changed_at"] = _iso(world.now())
+    return target
+
+
+def _initial_ask_change(iid: str, target: dict[str, Any] | None) -> None:
+    if target is None:
+        return
+    closed = target.pop("initial_closed", [])
+    if closed:
+        target["changed"] = True
+        target["change_line"] = (f"{iid}: ask{'s' if len(closed) > 1 else ''} "
+                                 f"{', '.join(closed)} already closed when it reported waiting; "
+                                 "other named asks remain open")
 
 
 def _pane_tree(world: World, pane: str,
@@ -629,7 +659,8 @@ def pulse(plan: Plan, plan_dir: Path, cfg: Config, world: World,
     ask_queues: dict[str, set[str] | None] = {}
     for iid, it in plan.items.items():
         target = snap["items"].get(iid, {}).get("wait_target")
-        if sts[iid] not in graph.ACTIVE + graph.PARKED or not target or target.get("changed"):
+        if (sts[iid] not in graph.ACTIVE + graph.PARKED or not target or
+                (target.get("changed") and target.get("kind") == "file")):
             continue
         kind = target.get("kind")
         if kind == "file":
@@ -672,6 +703,7 @@ def pulse(plan: Plan, plan_dir: Path, cfg: Config, world: World,
             if (graph.states(plan, doc)[iid] in graph.ACTIVE + graph.PARKED and
                     rec.get("waiting") == line and rec.get("last_report") == last and
                     not rec.get("wait_target")):
+                _initial_ask_change(iid, target)
                 rec["wait_target"] = target
         for iid, (worktree, path, start, old_id, old_digest, read, pending) in file_reports.items():
             rec = _rec(doc, iid)
@@ -735,14 +767,16 @@ def pulse(plan: Plan, plan_dir: Path, cfg: Config, world: World,
                 ids = _ask_target_ids(target)
                 seen = _ask_target_seen(target)
                 closed = sorted(seen - reading)
-                seen.update(set(ids) & reading)
-                target["observed_open"] = ids[0] in seen if target["kind"] == "ask" else sorted(seen)
+                still_open = set(ids) & reading
+                target["observed_open"] = (ids[0] in still_open if target["kind"] == "ask"
+                                           else sorted(still_open))
                 moved = bool(closed)
                 value = ", ".join(closed)
                 line = (f"{iid}: ask{'s' if len(closed) > 1 else ''} {value} closed since it "
                         "reported waiting on it; tell it to resume")
             if moved:
                 target["changed"] = True
+                target["changed_at"] = _iso(now)
                 target["change_line"] = line
                 changes.append(line)
                 _event(plan_dir, now, iid, "wait_target_changed", target=value)
@@ -766,7 +800,7 @@ def pulse(plan: Plan, plan_dir: Path, cfg: Config, world: World,
             if sts[iid] not in graph.ACTIVE or not (rec.get("session") or rec.get("pane")
                                                     or rec.get("wid")):
                 continue
-            if doc.get("workers", {}).get(rec.get("wid", ""), {}).get("worker") == "retired":
+            if retired_named_wait(doc, rec):
                 continue
             worker = _liveness(rec, live_by_repo.get(it.repo) if rec.get("session") else None,
                                world, now, grace)
@@ -841,6 +875,11 @@ def pulse(plan: Plan, plan_dir: Path, cfg: Config, world: World,
 # --- wait rounds --------------------------------------------------------------------------
 
 ROUND_CAP_DAYS = 14.0   # the backoff ceiling for an item with no nag_after of its own
+
+
+def _ask_change_cooldown(target: dict[str, Any], now: dt.datetime, minutes: float) -> bool:
+    changed = _parse(target.get("changed_at", ""))
+    return changed is not None and now < changed + dt.timedelta(minutes=minutes)
 
 
 def _age(minutes: float) -> str:
@@ -925,7 +964,7 @@ def wait_rounds(plan: Plan, plan_dir: Path, world: World) -> list[str]:
         rec = snap["items"][iid]
         target = rec.get("wait_target", {})
         if w["state"] == "waiting" and _ask_target_ids(target):
-            if target.get("changed"):
+            if _ask_change_cooldown(target, now, threshold):
                 continue  # target-change attention is already owed to the PM
             repo = plan.items[iid].repo
             if repo not in ask_queues:
@@ -961,7 +1000,7 @@ def wait_rounds(plan: Plan, plan_dir: Path, world: World) -> list[str]:
             rec = doc["items"][iid]
             target = rec.get("wait_target", {})
             if w["state"] == "waiting" and _ask_target_ids(target):
-                if target.get("changed"):
+                if _ask_change_cooldown(target, now, threshold):
                     continue
                 opened = ask_queues.get(plan.items[iid].repo)
                 if opened is not None and set(_ask_target_ids(target)) <= opened:
@@ -2521,6 +2560,8 @@ def worker_retire(plan: Plan, plan_dir: Path, world: World, wid: str,
             rec = doc.get("items", {}).get(iid, {})
             if graph.states(plan, doc).get(iid) in graph.ACTIVE and rec.get("waiting") and \
                     _ask_target_ids(rec.get("wait_target", {})):
+                rec["retired_wait"] = {"line": rec["waiting"],
+                                       "asks": _ask_target_ids(rec["wait_target"])}
                 rec["worker"] = "dead"  # release its slot; retain conversation evidence if any
         _event(plan_dir, world.now(), "", "worker-retire", wid=wid, pane=pane, worktree=tree,
                keep_worktree=keep_worktree)
@@ -3071,6 +3112,7 @@ def _apply_report(plan: Plan, plan_dir: Path, doc: dict[str, Any], iid: str, sta
         rec[state] = line
         if state == "waiting":
             if target is not None:
+                _initial_ask_change(iid, target)
                 rec["wait_target"] = target
         outcome = f"{iid} flagged {state}"
     elif state == "done":
