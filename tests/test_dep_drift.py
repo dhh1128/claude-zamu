@@ -477,6 +477,18 @@ def test_worker_without_marker_uses_its_directory_account_not_the_pm_account(tmp
                                      str(repo / ".worktrees" / "a")) == str(fake_home / ".claude")
 
 
+def test_plain_claude_without_marker_inherits_the_pm_account(tmp_path, monkeypatch):
+    fake_home = tmp_path / "home"
+    monkeypatch.setattr(Path, "home", lambda: fake_home)
+    repo = fake_home / "code" / "personal" / "app"
+    repo.mkdir(parents=True)
+    pm_account = str(fake_home / ".claude-tessera")
+    plan, _ = plan_at(tmp_path)
+    doc = {"pm": {"claude_config_dir": pm_account}}
+    assert engine._worker_config_dir(plan, doc, plan.items["a"],
+                                     str(repo / ".worktrees" / "a"), False) == pm_account
+
+
 def test_worker_directory_account_follows_simple_envrc(tmp_path, monkeypatch):
     fake_home = tmp_path / "home"
     monkeypatch.setattr(Path, "home", lambda: fake_home)
@@ -581,7 +593,9 @@ def test_worker_started_before_account_field_uses_its_worktree_marker(box, tmp_p
     skill = other / "skills" / "zamu"
     skill.mkdir(parents=True)
     (skill / "SKILL.md").write_text("worker v1")
-    worktrees = tmp_path / "repo" / ".worktrees"
+    fake_home = tmp_path / "home"
+    monkeypatch.setattr(Path, "home", lambda: fake_home)
+    worktrees = fake_home / "code" / "repo" / ".worktrees"
     worktrees.mkdir(parents=True)
     (worktrees / ".claude-account").write_text(str(other) + "\n")
     monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(box.cdir))
@@ -616,6 +630,48 @@ def test_account_mismatch_names_rebaseline_once(box, tmp_path):
     (line,), _ = engine.dep_pass(plan, d, box.world())
     assert "rebaseline" in line and "account" in line
     assert engine.dep_pass(plan, d, box.world()) == ([], [])
+
+
+def test_pm_account_mismatch_still_tells_worker_about_its_skill(box, tmp_path,
+                                                                 monkeypatch, told):
+    plan, d = plan_at(tmp_path)
+    other = tmp_path / "worker-account"
+    skill = other / "skills" / "zamu"
+    skill.mkdir(parents=True)
+    (skill / "SKILL.md").write_text("worker v1")
+    monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(box.cdir))
+    w = engine.World(now=lambda: T0, which=box.which)
+    engine.attach(d, w, "/r", "pm")
+    engine.dep_baseline(plan, d, w)
+    worker(d, "running", engine.worker_dep_baseline(plan, w, str(other)))
+    with store.transaction(d) as doc:
+        doc["pm"]["claude_config_dir"] = str(tmp_path / "other-pm-account")
+        doc["items"]["a"]["claude_config_dir"] = str(other)
+    (skill / "SKILL.md").write_text("worker v2")
+    wake, _ = engine.dep_pass(plan, d, w)
+    assert any("rebaseline" in line for line in wake)
+    assert any("told a its zamu skill changed" in line for line in wake)
+    assert len(told) == 1
+
+
+def test_resolved_account_clears_stale_notice_and_shows_real_drift(box, tmp_path,
+                                                                   monkeypatch):
+    plan, d = plan_at(tmp_path)
+    monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(box.cdir))
+    w = engine.World(now=lambda: T0, which=box.which)
+    engine.attach(d, w, "/r", "pm")
+    engine.dep_baseline(plan, d, w)
+    with store.transaction(d) as doc:
+        doc["pm"]["claude_config_dir"] = str(tmp_path / "wrong-account")
+    engine.dep_pass(plan, d, w)
+    assert "rebaseline" in engine.deps_line(store.read(d))
+    with store.transaction(d) as doc:
+        doc["pm"]["claude_config_dir"] = str(box.cdir)
+    commit(box.repo, "claude/CLAUDE.core.md", "core v2", "real change")
+    wake, _ = engine.dep_pass(plan, d, w)
+    assert any("real change" in line for line in wake)
+    line = engine.deps_line(store.read(d))
+    assert "changed since PM start" in line and "rebaseline" not in line
 
 
 def test_baseline_retries_when_pm_account_changes_during_discovery(tmp_path, monkeypatch):

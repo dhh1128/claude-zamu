@@ -3554,7 +3554,10 @@ def dep_pass(plan: Plan, plan_dir: Path, world: World) -> tuple[list[str], list[
     dd = snap.get("deps")
     account = _pm_config_dir(plan, snap)
     baseline_account = (dd or {}).get("config_dir")
+    pm_scan = True
+    pm_wake: list[str] = []
     if dd and (not baseline_account or baseline_account != account):
+        pm_scan = False
         detail = (f"PM account baseline is unknown; run `zamu pm rebaseline {plan.name}`"
                   if not baseline_account else
                   f"PM account differs from tools baseline ({baseline_account} -> {account}); "
@@ -3563,14 +3566,22 @@ def dep_pass(plan: Plan, plan_dir: Path, world: World) -> tuple[list[str], list[
             live = doc.get("deps")
             if (live and live.get("at") == dd.get("at") and
                     live.get("config_dir") == baseline_account and
+                    _pm_config_dir(plan, doc) == account and
                     live.get("account_notice") != detail):
                 live["account_notice"] = detail
                 _event(plan_dir, world.now(), "", "deps_account", line=detail)
-                return [f"tools: {detail}"], []
-        return [], []
-    sources = dep_sources(plan, world, account)
+                pm_wake.append(f"tools: {detail}")
+    elif dd and dd.get("account_notice"):
+        with store.transaction(plan_dir) as doc:
+            live = doc.get("deps")
+            if (live and live.get("at") == dd.get("at") and
+                    live.get("config_dir") == account and
+                    _pm_config_dir(plan, doc) == account):
+                live.pop("account_notice", None)
+    sources = dep_sources(plan, world, account) if pm_scan else []
     if sources is None:
-        return [], []
+        pm_scan = False
+        sources = []
     snaps = _dep_snaps(sources)
     now = world.now()
     # Lines are kept with the source they are about until the write, so a pass that loses a
@@ -3580,7 +3591,7 @@ def dep_pass(plan: Plan, plan_dir: Path, world: World) -> tuple[list[str], list[
     updates: dict[str, tuple[dict[str, Any] | None, dict[str, Any], dict[str, Any] | None]] = {}
     unread = set((dd or {}).get("unreadable", []))
     readable: set[str] = set()
-    if dd:
+    if dd and pm_scan:
         base, seen = dd.get("base", {}), dd.get("seen", {})
         for s in sources:
             cur = snaps[s.key]
@@ -3673,13 +3684,14 @@ def dep_pass(plan: Plan, plan_dir: Path, world: World) -> tuple[list[str], list[
                             f"step that uses {name}, read {deps_mod.skill_path(s, cur, name)}.")
                     tells.append((iid, tag, text))
 
-    wake: list[str] = []
+    wake: list[str] = pm_wake
     quiet: list[str] = []
-    if dd:
+    if dd and pm_scan:
         with store.transaction(plan_dir) as doc:
             live = doc.get("deps")
             if (live and live.get("at") == dd.get("at") and
-                    live.get("config_dir") == dd.get("config_dir")):
+                    live.get("config_dir") == dd.get("config_dir") and
+                    _pm_config_dir(plan, doc) == account):
                 drop: set[str] = set()
                 for key, (prev, cur, rec) in updates.items():
                     if live["seen"].get(key) != prev:
@@ -3698,7 +3710,7 @@ def dep_pass(plan: Plan, plan_dir: Path, world: World) -> tuple[list[str], list[
                 cleared = readable & set(dd.get("unreadable", []))
                 in_play = {s.key for s in sources} | set(live.get("base", {}))
                 live["unreadable"] = sorted(((was | unread) - cleared) & in_play)
-                wake = [ln for k, ln in wake_k if k not in drop]
+                wake += [ln for k, ln in wake_k if k not in drop]
                 quiet = [ln for k, ln in quiet_k if k not in drop]
         for line in wake + quiet:
             _event(plan_dir, now, "", "deps", line=line)
