@@ -14,6 +14,7 @@ if str(REPO_ROOT) not in sys.path:
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import pytest  # noqa: E402
+from zamu import trust  # noqa: E402
 
 
 @pytest.fixture(autouse=True)
@@ -26,6 +27,8 @@ def _isolated_home(tmp_path, monkeypatch):
     monkeypatch.setenv("ZAMU_ADDENDUM", str(tmp_path / "addendum.md"))
     # Tool-drift discovery reads the account's config directory and CLIs on PATH; never the real ones.
     monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(tmp_path / "claude-config"))
+    # Engine worlds use a fake trust answer; reader tests call their imported real function.
+    monkeypatch.setattr(trust, "workspace_trusted", lambda account, root: True)
     monkeypatch.setenv("ZAMU_DEP_CLIS", "")
     monkeypatch.delenv("ZAMU_PLAN", raising=False)
     monkeypatch.delenv("ZAMU_MAX_WORKERS", raising=False)

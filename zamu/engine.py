@@ -22,7 +22,7 @@ from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any, Callable
 
-from . import budgets, deps as deps_mod, discoveries, doorbell, graph, launch as launch_mod, oracles, pane as pane_mod, plan_admit as admit_mod, procs as procs_mod, prwatch, store
+from . import budgets, deps as deps_mod, discoveries, doorbell, graph, launch as launch_mod, oracles, pane as pane_mod, plan_admit as admit_mod, procs as procs_mod, prwatch, store, trust as trust_mod
 from .config import Config, ConfigError, ModelSpec
 from .coord import Coord
 from .plan import Item, Plan
@@ -44,6 +44,8 @@ class World:
     coord: Coord = field(default_factory=Coord)
     oracle_run: oracles.Runner = oracles.default_runner
     run: launch_mod.Run = launch_mod.default_run
+    #: (Claude config directory, exact workspace root) -> trusted, untrusted, or unreadable.
+    workspace_trust: Callable[[str, str], "bool | None"] = lambda account, root: trust_mod.workspace_trusted(account, root)
     now: Callable[[], dt.datetime] = utcnow
     tmux_session: Callable[[], str] = lambda: ""
     cwd: Callable[[], str] = lambda: str(Path.cwd())
@@ -98,6 +100,24 @@ class BusyError(EngineError):
 
 class AdmitHeld(BusyError):
     """The plan's own admit hook holds launches: not now, or it could not be asked."""
+
+
+def _require_workspace_trust(ln: launch_mod.Launch, world: World) -> None:
+    if ln.engine != "claude":
+        return
+    verdict = world.workspace_trust(ln.claude_config_dir, ln.worktree)
+    if verdict is True:
+        return
+    state = trust_mod.state_path(ln.claude_config_dir)
+    setup = [step.shell() for step in ln.steps if step.argv[:2] == ("git", "-C")]
+    env = (["env", "-u", "CLAUDE_CONFIG_DIR"] if
+           not ln.claude_config_dir or Path(ln.claude_config_dir) == Path.home() / ".claude" else
+           ["env", f"CLAUDE_CONFIG_DIR={ln.claude_config_dir}"])
+    setup.append(f"cd {shlex.quote(ln.worktree)} && {shlex.join([*env, 'claude'])}")
+    reason = "not trusted" if verdict is False else f"trust state {state} is unreadable"
+    raise EngineError(f"Claude workspace {ln.worktree} is {reason} for account {state}. "
+                      f"Run {' && '.join(setup)}, choose 'Yes, I trust this folder', "
+                      "exit Claude, then retry zamu.")
 
 
 def _iso(t: dt.datetime) -> str:
@@ -2192,7 +2212,7 @@ def prepare(plan: Plan, plan_dir: Path, cfg: Config, world: World, ids: list[str
             plan, doc, it, wt, Path(launcher).name == "claude-acct")
         if account is None:
             raise EngineError(f"could not read {wt}'s Claude account marker")
-        out.append(launch_mod.plan_launch(
+        ln = launch_mod.plan_launch(
             plan, it, tmux_session=cfg.tmux_session or world.tmux_session(),
             claude=cfg.engines[selected], engine=selected,
             default_branch=default, worktree_exists=exists,
@@ -2200,7 +2220,9 @@ def prepare(plan: Plan, plan_dir: Path, cfg: Config, world: World, ids: list[str
             session=session, worktree=kept, changed=changed, parked=parked,
             model=spec.model, reasoning_effort=spec.reasoning_effort,
             tier=rec.get("tier", "") if relaunch or parked else it.tier,
-            config_dir=account))
+            config_dir=account)
+        _require_workspace_trust(ln, world)
+        out.append(ln)
     return out
 
 
@@ -2443,6 +2465,7 @@ def commit_launch(plan: Plan, plan_dir: Path, cfg: Config, world: World,
             ok, why = admit(cfg, world)
             if ok is False:
                 raise BusyError(f"the box is busy, so {ln.item} waits to resume: {why}")
+        _require_workspace_trust(ln, world)
         got = launch_mod.execute(ln, world.run)
         rec = _rec(doc, ln.item)
         if not ln.resume or not rec.get("bases"):
@@ -3635,9 +3658,15 @@ def attach(plan_dir: Path, world: World, repo: str, target: str, pane: str = "",
 
 def _worker_config_dir(plan: Plan, doc: dict[str, Any], it: Item, worktree: str,
                        directory_rule: bool = True) -> str | None:
-    """Resolve the worktree's account, following this box's marker and direnv conventions."""
+    """Resolve an item's account, then the directory's marker and direnv conventions."""
     if it.claude_config_dir:
         return it.claude_config_dir
+    return _directory_config_dir(plan, doc, worktree, directory_rule)
+
+
+def _directory_config_dir(plan: Plan, doc: dict[str, Any], worktree: str,
+                          directory_rule: bool = True) -> str | None:
+    """Resolve a worker or PM directory's Claude account."""
     home = Path.home()
     root = home / "code"
     path = Path(worktree)
@@ -3666,7 +3695,7 @@ def _worker_config_dir(plan: Plan, doc: dict[str, Any], it: Item, worktree: str,
             return str(account)
     if not directory_rule:
         return (doc.get("pm", {}).get("claude_config_dir") or plan.claude_config_dir
-                or doc.get("deps", {}).get("config_dir") or "")
+                or doc.get("deps", {}).get("config_dir") or str(deps_mod.config_dir()))
     for path in ancestors:
         envrc = path / ".envrc"
         try:
@@ -3711,7 +3740,8 @@ def prepare_pm(plan: Plan, plan_dir: Path, cfg: Config, world: World, action: st
     brief = plan_dir / "pm.md"
     if not brief.is_file():
         raise EngineError(f"{brief} is missing; write the plan's standing PM brief first.")
-    pm = store.read(plan_dir).get("pm", {})
+    doc = store.read(plan_dir)
+    pm = doc.get("pm", {})
     repo = pm.get("repo") or plan.pm_repo or world.cwd()
     session = tmux_session or pm.get("tmux_session", "")
     if not repo:
@@ -3736,10 +3766,16 @@ def prepare_pm(plan: Plan, plan_dir: Path, cfg: Config, world: World, action: st
                               f"from session-coord; {_repair_action(repair)}.")
     elif action == "restart":
         raise EngineError("no PM has been attached to restart; use `zamu pm start`.")
-    account = plan.claude_config_dir or pm.get("claude_config_dir") or ""
-    return replace(launch_mod.plan_pm_launch(plan, repo, session, cfg.engines["claude"],
-                                             account),
-                   pm_guard=(target, pm.get("status", ""), pm.get("since", "")))
+    launcher = cfg.engines["claude"][0] if cfg.engines["claude"] else ""
+    account = (plan.claude_config_dir or pm.get("claude_config_dir") or
+               _directory_config_dir(plan, doc, repo, Path(launcher).name == "claude-acct"))
+    if account is None:
+        raise EngineError(f"could not read {repo}'s Claude account marker")
+    ln = replace(launch_mod.plan_pm_launch(plan, repo, session, cfg.engines["claude"],
+                                           account),
+                 pm_guard=(target, pm.get("status", ""), pm.get("since", "")))
+    _require_workspace_trust(ln, world)
+    return ln
 
 
 def commit_pm(plan: Plan, plan_dir: Path, cfg: Config, world: World,
@@ -3754,6 +3790,7 @@ def commit_pm(plan: Plan, plan_dir: Path, cfg: Config, world: World,
         pm = doc.get("pm", {})
         if (pm.get("target", ""), pm.get("status", ""), pm.get("since", "")) != ln.pm_guard:
             raise EngineError("the PM attachment changed while launching; run the command again.")
+        _require_workspace_trust(ln, world)
         got = launch_mod.execute(ln, world.run)
         doc["pm"] = {**pm, "repo": ln.worktree, "target": ln.pm_target, "pane": got.get("pane", ""),
                      "tmux_session": ln.tmux_session,

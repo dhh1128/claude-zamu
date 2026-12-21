@@ -5,6 +5,8 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
+import pytest
+
 from zamu import cli, engine, launch as launch_mod, store, watch
 from zamu.config import Config
 from zamu.coord import Coord
@@ -31,7 +33,9 @@ class Messages(Coord):
         return True, ""
 
 
-def test_watcher_pages_pm_after_launch_and_relaunch(tmp_path):
+@pytest.mark.parametrize("fixture", ["claude_trust_pane.txt",
+                                     "claude_trust_pane_2_1_354.txt"])
+def test_watcher_pages_pm_after_launch_and_relaunch(tmp_path, fixture):
     plan_dir = tmp_path / "plan"
     plan_dir.mkdir()
     repo = make_repo(tmp_path, "repo")
@@ -40,7 +44,7 @@ def test_watcher_pages_pm_after_launch_and_relaunch(tmp_path):
         f'repo = "{repo}"\noracle = "manual"\n')
     plan = load(plan_dir / "plan.toml", name="plan")
     engine.attach(plan_dir, engine.World(now=lambda: T0), str(repo), "pm", "%1")
-    full = (Path(__file__).parent / "fixtures" / "claude_trust_pane.txt").read_text()
+    full = (Path(__file__).parent / "fixtures" / fixture).read_text()
     capture = "\n".join(full.splitlines()[-15:])
     messages = Messages()
     panes = iter(("%5", "%6"))

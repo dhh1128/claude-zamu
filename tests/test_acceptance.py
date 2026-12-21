@@ -177,7 +177,9 @@ def test_3_dry_run_prints_the_worktree_and_tmux_command_and_executes_nothing(w):
     assert f"git -C {core} worktree add {wt} -b core-lib origin/main" in out
     line = next(l for l in out.splitlines() if l.startswith("tmux new-window"))
     sid = line.split("--session-id ")[1].split()[0]
-    assert f"-n core-lib -c {wt} {WRAP} zamu-worker:{sid} claude --session-id {sid} " in line
+    account = w.env["CLAUDE_CONFIG_DIR"]
+    assert (f"-n core-lib -c {wt} {WRAP} zamu-worker:{sid} "
+            f"env CLAUDE_CONFIG_DIR={account} claude --session-id {sid} ") in line
     assert "briefs/common.md then " in line and "briefs/core-lib.md" in line
     assert "zamu report --plan roadmap core-lib" in line
     assert "dry run: nothing was executed" in out
@@ -427,7 +429,9 @@ def test_relaunching_an_adopted_worker_reuses_its_recorded_tree(w):
     out = w.zamu("launch", "--relaunch", "app-decisions").stdout
     assert "worktree add" not in out
     line = next(l for l in out.splitlines() if l.startswith("tmux new-window"))
-    assert f"-c {app} {WRAP} zamu-worker:hand-1 claude --resume hand-1" in line
+    account = w.env["CLAUDE_CONFIG_DIR"]
+    assert (f"-c {app} {WRAP} zamu-worker:hand-1 "
+            f"env CLAUDE_CONFIG_DIR={account} claude --resume hand-1") in line
 
 
 def test_launch_runs_claude_under_a_shell_so_session_coord_can_find_it(w):
@@ -437,7 +441,8 @@ def test_launch_runs_claude_under_a_shell_so_session_coord_can_find_it(w):
     i = call.index("-c")
     assert call[i + 2:i + 5] == ["sh", "-c", '"$@"; exec "${SHELL:-/bin/sh}" -l']
     assert call[i + 5] == "zamu-worker:" + call[call.index("--session-id") + 1]
-    assert call[i + 6] == "claude"
+    assert call[i + 6:i + 9] == ["env", f"CLAUDE_CONFIG_DIR={w.env['CLAUDE_CONFIG_DIR']}",
+                                "claude"]
     prompt = call[-1]
     assert "do not stop to ask the user" in prompt
 

@@ -20,6 +20,12 @@ def test_claude_trust_dialog_matches_a_live_visible_capture():
     assert not pane.trust_dialog("Yes, I trust this folder\n❯ Ready\n")
 
 
+def test_claude_trust_dialog_matches_2_1_354_lowercase_confirmation():
+    capture = (FIXTURES / "claude_trust_pane_2_1_354.txt").read_text()
+    assert pane.trust_dialog(capture)
+    assert pane.trust_dialog("\n".join(capture.rstrip().splitlines()[-5:]))
+
+
 def test_claude_completion_verbs_are_status_not_worker_words():
     for verb in ("Churned", "Cogitated", "Brewed", "Worked"):
         capture = ("I'm continuing with the acceptance tests.\n"

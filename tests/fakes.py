@@ -13,6 +13,7 @@ import os
 import stat
 import subprocess
 import sys
+import tomllib
 from pathlib import Path
 
 BIN = Path(__file__).resolve().parents[1] / "bin" / "zamu"
@@ -101,12 +102,32 @@ class World:
         _exe(bindir / "session-coord", SESSION_COORD)
         _exe(bindir / "tmux", TMUX)
         _exe(bindir / "gh", GH)
+        self.home = tmp / "home"
+        self.home.mkdir()
         self.env = {**os.environ, "PATH": f"{bindir}{os.pathsep}{os.environ['PATH']}",
-                    "FAKE_DIR": str(self.fake)}
+                    "FAKE_DIR": str(self.fake), "HOME": str(self.home)}
         self.signals = tmp / "signals"
         self.signals.mkdir()
 
     def zamu(self, *args: str, env: dict | None = None, check: bool = True):
+        # CLI tests run in fresh processes, beyond pytest's monkeypatch. Give those
+        # processes a private Claude state with the fake plan's roots already trusted.
+        roots = {str(self.tmp)}
+        roots.update(str(p) for p in self.tmp.iterdir() if p.is_dir())
+        plans = Path(self.env["ZAMU_HOME"]) / "plans"
+        for path in plans.glob("*/plan.toml"):
+            doc = tomllib.loads(path.read_text())
+            for iid, item in doc.get("items", {}).items():
+                if repo := item.get("repo"):
+                    roots.add(str(Path(repo)))
+                    roots.add(str(Path(repo) / ".worktrees" / item.get("topic", iid)))
+        state = json.dumps({"projects": {
+            root: {"hasTrustDialogAccepted": True} for root in roots}})
+        (self.home / ".claude.json").write_text(state)
+        account = Path(self.env.get("CLAUDE_CONFIG_DIR", ""))
+        if account.is_relative_to(self.tmp):
+            account.mkdir(parents=True, exist_ok=True)
+            (account / ".claude.json").write_text(state)
         r = subprocess.run([sys.executable, str(BIN), *args], capture_output=True, text=True,
                            env={**self.env, **(env or {})}, cwd=self.tmp)
         if check and r.returncode != 0:
