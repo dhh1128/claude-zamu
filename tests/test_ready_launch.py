@@ -3,9 +3,12 @@
 import os
 from types import SimpleNamespace
 
+import pytest
+
 from zamu import cli, engine, watch
 from zamu.config import Config
 from zamu.plan import parse
+from test_watch import FakeCoord, _setup as watch_setup, _world as watch_world
 
 
 def plan_with_items(tmp_path, engines, admit=""):
@@ -34,6 +37,38 @@ def test_ready_fills_all_slots_without_metered_gates(tmp_path):
     world = engine.World()
     assert engine.ready_to_fill(plan, tmp_path, cfg, world) == ["i0", "i1", "i2"]
     assert engine.ready_launch_reasons(plan, tmp_path, cfg, world) == {"i3": "3 of 3 slots used"}
+
+
+def test_unreadable_admission_falls_back_to_slot_cap(tmp_path):
+    plan = plan_with_items(tmp_path, ["claude"] * 3)
+    cfg = Config(max_workers=3, admission=("headroom",))
+    world = engine.World(run=lambda argv: (2, "", "probe offline"))
+    assert engine.ready_launch_plan(plan, tmp_path, cfg, world) == (["i0", "i1", "i2"], {})
+
+
+@pytest.mark.parametrize("gate", ["unmetered", "unknown"])
+def test_global_watcher_fills_slots_without_a_metered_gate(tmp_path, gate):
+    d = watch_setup(tmp_path, items=4)
+    path = d / "plan.toml"
+    body = path.read_text()
+    for n in range(4):
+        body = body.replace(f"[items.i{n}]\n", f'[items.i{n}]\nengine="codex"\n')
+    path.write_text(body)
+    cfg = Config(max_workers=3, engines={"claude": ("claude",), "codex": ("codex",)},
+                 budgets={"claude": ("probe",)} if gate == "unmetered" else {},
+                 admission=("headroom",) if gate == "unknown" else ())
+    coord, ran = FakeCoord(), []
+
+    def world():
+        w = watch_world(coord, ran)()
+        original = w.run
+        w.run = lambda argv: ((2, "", "probe offline") if argv[0] == "headroom" else
+                              (0, "{}", "") if argv[0] == "probe" else original(argv))
+        return w
+
+    (tick,) = watch.cycle(None, cfg, world, oracles_due=False, notify=False)
+    assert [line.split()[0] for line in tick.launched] == ["i0", "i1", "i2"]
+    assert tick.ready_holds["i3"] == "3 of 3 slots used"
 
 
 def test_ready_names_the_provisional_engine_cap_holder(tmp_path):

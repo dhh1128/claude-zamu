@@ -980,7 +980,7 @@ def test_an_admission_command_that_cannot_run_falls_back_to_the_count(tmp_path):
         w.run = run
         return w
     t = watch.tick(d, config.load(), broken, oracles_due=True)
-    assert len(t.launched) == 1
+    assert len(t.launched) == 3  # unreadable admission falls back to the count cap
     assert any("admission unknown, count cap only" in a for a in t.attention)
 
 

@@ -2254,7 +2254,7 @@ def ready_launch_plan(plan: Plan, plan_dir: Path, cfg: Config,
     selected: list[str] = []
     planned_engines: dict[str, str] = {}
     reasons: dict[str, str] = {}
-    metered: set[str] = set(metered_this_pass or ())
+    metered: set[str] = set(metered_this_pass or ()) & cfg.budgets.keys()
     for iid in ready:
         it = plan.items[iid]
         if used >= cap:
@@ -2290,7 +2290,7 @@ def ready_launch_plan(plan: Plan, plan_dir: Path, cfg: Config,
         if box_ok is False:
             reasons[iid] = box_why or "box admission refused"
             continue
-        if cfg.admission and selected:
+        if cfg.admission and box_ok is True and selected:
             reasons[iid] = "box admission: one launch per pass"
             continue
         selected.append(iid)

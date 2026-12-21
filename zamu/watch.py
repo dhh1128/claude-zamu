@@ -253,7 +253,8 @@ def tick(plan_dir: Path, cfg: config.Config, base_world: Callable[[], engine.Wor
                 (ln,) = engine.prepare(plan, plan_dir, cfg, w, [iid])
                 got = engine.commit_launch(plan, plan_dir, cfg, w, ln)
                 t.launched.append(f"{iid} (pane {got.get('pane', '?')})")
-                t.pass_engines.add(ln.engine)
+                if ln.engine in cfg.budgets:
+                    t.pass_engines.add(ln.engine)
             except engine.BusyError as e:
                 t.pass_holds[iid] = str(e)  # a later reading refused; retry next tick
             except (config.ConfigError, engine.EngineError, LaunchError, OSError) as e:
@@ -261,7 +262,9 @@ def tick(plan_dir: Path, cfg: config.Config, base_world: Callable[[], engine.Wor
 
     if launch and plan.autolaunch:
         t.ready_holds = _ready_holds(plan, plan_dir, cfg, t,
-                                     admission_checked=bool(cfg.admission and t.launched),
+                                     admission_checked=bool(cfg.admission and w.box_admission
+                                                            and w.box_admission[0] is True
+                                                            and t.launched),
                                      launched_engines=t.pass_engines,
                                      box_reading=w.box_admission,
                                      box_refusal=next((why for why in t.pass_holds.values()
@@ -482,7 +485,7 @@ def cycle(ref: str | None, cfg: config.Config, base_world: Callable[[], engine.W
                                            engine.plan_budget_readings(
                                                plan, doc, cfg, engine._budget_readings(cfg, w))
                                            if cfg.budgets else {})[0])
-                if cfg.budgets and selected in launched_engines:
+                if selected in cfg.budgets and selected in launched_engines:
                     t.pass_holds[iid] = f"{selected} budget: one launch per pass"
                     continue
                 since = engine._parse(rec.get('parked', {}).get('at', '') if parked else
@@ -494,13 +497,12 @@ def cycle(ref: str | None, cfg: config.Config, base_world: Callable[[], engine.W
             break
         candidates.sort(key=lambda c: (-int(c[0]), -c[1], c[2], c[3], c[4]))
         _, _, _, name, iid, d, plan, w, t, selected, parked = candidates[0]
-        admission_checked = admission_checked or bool(cfg.admission)
         try:
             (ln,) = engine.prepare(plan, d, cfg, w, [iid], parked=parked)
             got = engine.commit_launch(plan, d, cfg, w, ln)
             t.launched.append(f"{iid}{' resumed' if parked else ''} (pane {got.get('pane', '?')})")
-            if selected:
-                launched_engines.add(selected)
+            if ln.engine in cfg.budgets:
+                launched_engines.add(ln.engine)
         except engine.BusyError as e:
             t.pass_holds[iid] = str(e)
             if str(e).startswith("the box is busy"):
@@ -510,8 +512,9 @@ def cycle(ref: str | None, cfg: config.Config, base_world: Callable[[], engine.W
             t.errors.append(f"could not {'resume' if parked else 'launch'} {iid}: {e}")
             t.pass_holds[iid] = str(e)
             failed.add((name, iid))
-        if cfg.admission:
-            break  # load from a launch is not visible to admission until the next tick
+        if cfg.admission and w.box_admission and w.box_admission[0] is not None:
+            admission_checked = w.box_admission[0] is True
+            break  # a known reading is for this attempt only; recheck next tick
 
     holders = []
     for d, plan, _, _ in entries:
