@@ -15,6 +15,8 @@ IDLE_FIXTURE = Path(__file__).parent / "fixtures" / "codex_idle_pane.txt"
 WORKING_FIXTURE = Path(__file__).parent / "fixtures" / "codex_working_pane.txt"
 WAITING_FIXTURE = Path(__file__).parent / "fixtures" / "codex_waiting_terminal_pane.txt"
 DONE_FIXTURE = Path(__file__).parent / "fixtures" / "codex_completed_turn_pane.txt"
+CLAUDE_SUGGESTION_FIXTURE = Path(__file__).parent / "fixtures" / "quiet_pane.txt"
+CLAUDE_TYPED_FIXTURE = Path(__file__).parent / "fixtures" / "claude_typed_draft_pane.txt"
 
 
 def captured(path: Path) -> str:
@@ -107,8 +109,34 @@ def test_codex_working_indicator_makes_empty_composer_busy():
 
 def test_claude_prompt_requires_visible_idle_composer():
     assert doorbell.claude_composer("│ ❯ \x1b[2mTry a question\x1b[0m │") == "empty"
+    assert doorbell.claude_composer(captured(CLAUDE_SUGGESTION_FIXTURE)) == "empty"
+    assert doorbell.claude_composer("❯ \x1b[2mok\x1b[0m") == "empty"
+    assert doorbell.claude_composer("❯ \x1b[2m>>> session-coord inbox\x1b[0m") == "empty"
+    assert doorbell.claude_composer("❯ user draft \x1b[2mTry more\x1b[0m") == "other"
+    assert doorbell.claude_composer("❯ >>> session-coord inbox \x1b[2mTry more\x1b[0m") == "exact"
+    assert doorbell.claude_composer(captured(CLAUDE_TYPED_FIXTURE)) == "other"
     assert doorbell.claude_composer("│ ❯ user draft │") == "other"
     assert doorbell.claude_composer("worker output only") is None
+
+
+def test_claude_idle_suggestion_rings_but_typed_draft_does_not(tmp_path):
+    plan, d = setup(tmp_path)
+    with store.transaction(d) as doc:
+        doc["items"]["a"]["engine"] = "claude"
+        doc["workers"]["w"]["engine"] = "claude"
+    coord = Coord()
+    coord.board = lambda repo: [{"session_id": "sid", "pane": "%9", "engine": "claude"}]
+    w, sent = world(coord, capture=captured(CLAUDE_SUGGESTION_FIXTURE))
+    engine.tell(plan, d, w, "a", "read the update")
+    assert sent == [("%9", doorbell.DOORBELL), ("%9", None)]
+    assert store.read(d)["workers"]["w"]["doorbell"]["state"] == "submitted"
+
+    coord.ids.clear()
+    sent.clear()
+    w.pane_capture = lambda pane: captured(CLAUDE_TYPED_FIXTURE)
+    engine.tell(plan, d, w, "a", "another update")
+    assert sent == []
+    assert store.read(d)["workers"]["w"]["doorbell"]["state"] == "queued"
 
 
 def test_tell_files_without_ringing_then_uses_own_path(tmp_path):

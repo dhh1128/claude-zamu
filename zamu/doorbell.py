@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import re
 
+from . import pane
+
 DOORBELL = " >>> session-coord inbox"
 ANSI = re.compile(r"\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\))")
 CODEX_BUSY = re.compile(r"^•\s+(?:Working|Waiting for background terminal)\b")
@@ -91,10 +93,11 @@ def claude_composer(capture: str | None) -> str | None:
         line = ANSI.sub("", raw).strip(" │┃║╭╮╰╯─")
         if not line.startswith("❯"):
             continue
+        line = ANSI.sub("", pane._drop_prompt_faint(raw)).strip(" │┃║╭╮╰╯─")
         value = line[1:].strip()
         if value == DOORBELL.strip():
             return "exact"
-        if not value or ("\x1b[2m" in raw and value.startswith(("Try ", "Ask Claude"))):
+        if not value:
             return "empty"
         return "other"
     return None

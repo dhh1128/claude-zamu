@@ -528,6 +528,11 @@ def test_colour_arguments_of_two_are_not_faint(colour):
     assert pane.tail(f"│ ❯ {colour}typed words\x1b[0m │\n") == ["│ ❯ typed words │"]
 
 
+def test_colon_subparameter_is_not_a_faint_attribute():
+    assert pane.tail("│ ❯ \x1b[4:2mtyped words\x1b[0m │\n") == ["│ ❯ typed words │"]
+    assert pane.tail("│ ❯ \x1b[4:2;2mTry this\x1b[0m │\n") == []
+
+
 def test_faint_after_a_colour_in_one_sequence_is_still_faint():
     assert pane.tail("ok\n│ ❯ \x1b[38;5;8;2mTry this\x1b[0m │\n") == ["ok"]
     assert pane.tail("│ ❯ typed \x1b[2mTry this\x1b[22m more │\n") == ["│ ❯ typed  more │"]

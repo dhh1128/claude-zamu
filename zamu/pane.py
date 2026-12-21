@@ -135,7 +135,9 @@ def _faint_after(params: str, faint: bool) -> bool:
     Only a standalone 2 sets faint. A 2 inside an extended colour (38;5;2, 38;2;R;G;B, and
     the same after 48 or 58) is a colour argument, and 0, 22 or an empty sequence reset.
     """
-    ps = [p for p in params.replace(":", ";").split(";")] if params else [""]
+    # Colon components belong to one SGR parameter (for example 4:2 is double underline).
+    # Only semicolons separate attributes that can turn faint on or off.
+    ps = params.split(";") if params else [""]
     i = 0
     while i < len(ps):
         p = ps[i]
