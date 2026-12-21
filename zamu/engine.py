@@ -88,6 +88,10 @@ class EngineError(RuntimeError):
     """A verb refused. The message says why and what to do instead."""
 
 
+class ParkedReportError(EngineError):
+    """A running report cannot unpark a saved conversation."""
+
+
 class BusyError(EngineError):
     """Admission refused a launch; a watcher may retry silently next tick."""
 
@@ -790,12 +794,18 @@ def pulse(plan: Plan, plan_dir: Path, cfg: Config, world: World,
                         rec["discovery_read_error"] = str(e)
                         break  # keep this report line for a later pulse
                     rec.pop("discovery_read_error", None)
-                    outcome = _apply_report(plan, plan_dir, doc, iid, state, line, when, verdict,
-                                            target=target, world=world)
-                    changes.append(f"{outcome}: {line}" if state in ("review", "done") + FLAGS
-                                   else outcome)
-                    if state in ("review", "done") + FLAGS:
-                        messages.append((outcome, line))
+                    try:
+                        outcome = _apply_report(plan, plan_dir, doc, iid, state, line, when,
+                                                verdict, target=target, world=world)
+                    except ParkedReportError as e:
+                        reason = f"{path}: refused report at byte {consumed}: {e}"
+                        rec.setdefault("report_file_errors", []).append(reason)
+                        _event(plan_dir, now, iid, "report_file_error", detail=reason)
+                    else:
+                        changes.append(f"{outcome}: {line}" if state in ("review", "done") + FLAGS
+                                       else outcome)
+                        if state in ("review", "done") + FLAGS:
+                            messages.append((outcome, line))
                 consumed = end
                 rec["report_offset"] = consumed
             if read.identity is not None:
@@ -3389,9 +3399,9 @@ def _apply_report(plan: Plan, plan_dir: Path, doc: dict[str, Any], iid: str, sta
     """Apply a command or file report while the plan transaction is held."""
     it = plan.items[iid]
     rec = _rec(doc, iid)
-    if rec.get("parked") and (rec.get("state") == "parked" or
-                               rec.get("worker") == "parked"):
-        raise EngineError(f"{iid}'s worker is parked; resume its conversation before reporting.")
+    if (state == "running" and rec.get("parked") and
+            (rec.get("state") == "parked" or rec.get("worker") == "parked")):
+        raise ParkedReportError(f"{iid}'s worker is parked; resume its conversation before reporting.")
     closed = False
     if rec.get("state") in graph.FINAL or it.pinned:
         outcome = f"{iid} is already {it.pinned or rec['state']}; report recorded only"

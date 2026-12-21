@@ -1,5 +1,7 @@
 """A parked review worker can resume work and receive its PM's message."""
 
+from pathlib import Path
+
 import pytest
 
 from zamu import cli, engine, graph, store
@@ -99,6 +101,39 @@ def test_running_report_cannot_strand_a_parked_conversation(tmp_path):
     with pytest.raises(engine.EngineError, match="resume"):
         engine.report(plan, tmp_path, world([]), "a", "running", "I am working")
     assert graph.states(plan, store.read(tmp_path))["a"] == "parked"
+
+
+def test_parked_item_still_accepts_non_running_reports(tmp_path):
+    plan = parked_review(tmp_path)
+    outcome = engine.report(plan, tmp_path, world([]), "a", "done", "maintainer merged PR")
+    assert "claimed done" in outcome  # manual oracle still needs a mark
+    rec = store.read(tmp_path)["items"]["a"]
+    assert rec["worker"] == "parked"
+    assert rec["parked"]["session"] == "sid"
+    ln, = engine.prepare(plan, tmp_path, Config(), launched_world([]), ["a"], parked=True,
+                         unblocked="continue after PM report")
+    assert ln.resume
+
+
+def test_legacy_parked_file_report_refusal_does_not_abort_pulse(tmp_path):
+    plan = parked_review(tmp_path)
+    with store.transaction(tmp_path) as doc:
+        doc["items"]["a"]["state"] = "running"  # legacy line-274 mismatch
+    tree = store.read(tmp_path)["items"]["a"]["worktree"]
+    reports = Path(tree) / ".zamu" / "reports"
+    reports.parent.mkdir(exist_ok=True)
+    line = "2026-12-03T12:01:00+00:00 running stale report from parked pane\n"
+    reports.write_text(line)
+    w = world([])
+    w.coord.live_sessions = lambda repo: set()
+    engine.pulse(plan, tmp_path, Config(), w, oracles_due=False)
+    rec = store.read(tmp_path)["items"]["a"]
+    assert rec["report_offset"] == len(line.encode())
+    assert len(rec["report_file_errors"]) == 1
+    assert "resume" in rec["report_file_errors"][0]
+    assert rec["worker"] == "dead"
+    engine.pulse(plan, tmp_path, Config(), w, oracles_due=False)
+    assert len(store.read(tmp_path)["items"]["a"]["report_file_errors"]) == 1
 
 
 def test_legacy_running_parked_record_can_be_resumed(tmp_path):
