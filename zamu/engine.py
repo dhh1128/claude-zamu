@@ -587,15 +587,39 @@ def _parse_report_line(raw: str) -> tuple[dt.datetime, str, str] | None:
     return when, parts[1], parts[2]
 
 
-def _pending_worktree_proofs(doc: dict[str, Any], world: World) -> dict[str, tuple[str, str, str]]:
-    """Read pane locations outside the state lock; a planned tree is not yet worker location."""
+def _pending_worktree_proofs(plan: Plan, doc: dict[str, Any], world: World,
+                             reported_iid: str = "") -> dict[str, tuple[str, str, str]]:
+    """Read positive location proofs outside the state lock before promoting a planned tree."""
     proofs = {}
+    boards: dict[str, list[dict] | None] = {}
     for wid, w in doc.get("workers", {}).items():
         pending, pane = w.get("pending_worktree", ""), w.get("pane", "")
         if not pending or not pane or not Path(pending).is_dir():
             continue
         cwd = world.pane_cwd(pane)
-        if cwd and Path(cwd).resolve() == Path(pending).resolve():
+        at_pending = bool(cwd and Path(cwd).resolve() == Path(pending).resolve())
+        if (not at_pending and reported_iid in w.get("items", []) and
+                doc.get("items", {}).get(reported_iid, {}).get("worktree") == pending and
+                world.pane() == pane and Path(world.cwd()).resolve() == Path(pending).resolve()):
+            at_pending = True
+        if not at_pending:
+            repos = {plan.items[iid].repo for iid in w.get("items", [])
+                     if iid in plan.items and
+                     doc.get("items", {}).get(iid, {}).get("worktree") == pending}
+            if len(repos) == 1:
+                repo = repos.pop()
+                if repo not in boards:
+                    board = getattr(world.coord, "board", None)
+                    boards[repo] = board(repo) if board else None
+                rows = boards[repo]
+                matches = ([row for row in rows if row.get("pane") == pane and
+                            (not w.get("session") or row.get("session_id") == w["session"]) and
+                            (not row.get("engine") or row["engine"] == w.get("engine"))]
+                           if rows is not None else [])
+                at_pending = (len(matches) == 1 and matches[0].get("workdir") and
+                              Path(matches[0]["workdir"]).resolve() == Path(pending).resolve() and
+                              world.pane_exists(pane) is True)
+        if at_pending:
             proofs[wid] = w.get("worktree", ""), pending, pane
     return proofs
 
@@ -607,6 +631,15 @@ def _promote_pending_worktrees(doc: dict[str, Any], proofs: dict[str, tuple[str,
                 and w.get("pane") == pane and Path(pending).is_dir()):
             w["worktree"] = pending
             w.pop("pending_worktree", None)
+
+
+def _registered_worktree_matches(rec: dict[str, Any], worker: dict[str, Any],
+                                 workdir: str) -> bool:
+    """A reused worker may still be in its old tree or have reached its planned tree."""
+    current = worker.get("worktree") or rec.get("worktree")
+    allowed = {path for path in (current, worker.get("pending_worktree")) if path}
+    return not workdir or not allowed or Path(workdir).resolve() in {
+        Path(path).resolve() for path in allowed}
 
 
 def pulse(plan: Plan, plan_dir: Path, cfg: Config, world: World,
@@ -622,7 +655,7 @@ def pulse(plan: Plan, plan_dir: Path, cfg: Config, world: World,
         return {"changes": [], "rounds": [], "budget_readings": {}, "plan_changed": True}
     now = world.now()
     snap = store.read(plan_dir)
-    worktree_proofs = _pending_worktree_proofs(snap, world)
+    worktree_proofs = _pending_worktree_proofs(plan, snap, world)
     sts = graph.states(plan, snap)
     ask_queues: dict[str, set[str] | None] = {}
     prior_wait_targets = {}
@@ -3120,11 +3153,10 @@ def doorbell_pass(plan: Plan, plan_dir: Path, world: World) -> None:
         rows = world.coord.board(repo)
         matches = ([r for r in rows if r.get("session_id") == session and r.get("pane") == pane]
                    if rows is not None else [])
-        worktree = rec.get("worktree") or worker.get("worktree")
         identity_ok = (len(matches) == 1 and
                        (not matches[0].get("engine") or matches[0]["engine"] == engine_name) and
-                       (not worktree or not matches[0].get("workdir") or
-                        Path(matches[0]["workdir"]).resolve() == Path(worktree).resolve()))
+                       _registered_worktree_matches(rec, worker,
+                                                    matches[0].get("workdir", "")))
         if not identity_ok or world.pane_exists(pane) is not True:
             with store.transaction(plan_dir) as doc:
                 doc["workers"][wid]["doorbell"]["attention"] = f"doorbell for {wid}: pane {pane} ownership could not be confirmed"
@@ -3319,8 +3351,7 @@ def tell(plan: Plan, plan_dir: Path, world: World, item_or_wid: str, text: str) 
     if len(matches) != 1 or (matches[0].get("engine") and matches[0]["engine"] != engine_name):
         raise EngineError(f"worker {wid} is not registered with session-coord at its recorded identity; nothing sent.")
     registered_pane = matches[0].get("pane", "")
-    worktree = rec.get("worktree") or worker.get("worktree", "")
-    if worktree and matches[0].get("workdir") and Path(matches[0]["workdir"]).resolve() != Path(worktree).resolve():
+    if not _registered_worktree_matches(rec, worker, matches[0].get("workdir", "")):
         raise EngineError(f"worker {wid}'s registered worktree changed; nothing sent.")
     if pane and registered_pane and registered_pane != pane:
         raise EngineError(f"worker {wid}'s registered pane changed from {pane} to {registered_pane}; nothing sent.")
@@ -3481,7 +3512,8 @@ def report(plan: Plan, plan_dir: Path, world: World, iid: str, state: str, line:
         claim_keys = list(procs_mod.claim_roots(ps, {key: True for key in claim_keys}))
     it = plan.items[iid]
     now = world.now()
-    worktree_proofs = _pending_worktree_proofs(store.read(plan_dir), world)
+    worktree_proofs = _pending_worktree_proofs(plan, store.read(plan_dir), world,
+                                               reported_iid=iid)
     target = _wait_target(on, world.cwd(), it.repo, world) if on else None
     if state == "waiting" and not on:
         target = _inferred_ask_target(line, it.repo, world)
