@@ -586,6 +586,26 @@ def test_worker_uses_its_recorded_account_when_it_differs_from_pm(box, tmp_path,
     assert engine.dep_pass(plan, d, w) == ([], [])
 
 
+def test_pm_drift_survives_a_worker_on_another_account(box, tmp_path, monkeypatch):
+    plan, d = plan_at(tmp_path)
+    other = tmp_path / "worker-account"
+    skill = other / "skills" / "zamu"
+    skill.mkdir(parents=True)
+    (skill / "SKILL.md").write_text("worker v1")
+    monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(box.cdir))
+    w = engine.World(now=lambda: T0, which=box.which)
+    engine.attach(d, w, "/r", "pm")
+    engine.dep_baseline(plan, d, w)
+    worker(d, "running", engine.worker_dep_baseline(plan, w, str(other)))
+    with store.transaction(d) as doc:
+        doc["items"]["a"]["claude_config_dir"] = str(other)
+    commit(box.repo, "claude/CLAUDE.core.md", "core v2", "PM core change")
+    wake, quiet = engine.dep_pass(plan, d, w)
+    assert len(wake) == 1 and "PM core change" in wake[0] and quiet == []
+    assert "1 changed since PM start" in engine.deps_line(store.read(d))
+    assert engine.dep_pass(plan, d, w) == ([], [])
+
+
 def test_worker_started_before_account_field_uses_its_worktree_marker(box, tmp_path,
                                                                        monkeypatch, told):
     plan, d = plan_at(tmp_path)

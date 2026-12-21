@@ -3654,22 +3654,22 @@ def dep_pass(plan: Plan, plan_dir: Path, world: World) -> tuple[list[str], list[
             continue
         want = deps_mod.step_skills(sts[iid])
         told = set(rec.get("deps_told", []))
-        account = rec.get("claude_config_dir")
-        if not account:
+        worker_account = rec.get("claude_config_dir")
+        if not worker_account:
             try:
-                account = _worker_config_dir(plan, snap, it,
-                                             rec.get("worktree") or it.repo)
+                worker_account = _worker_config_dir(plan, snap, it,
+                                                    rec.get("worktree") or it.repo)
             except EngineError:
                 continue  # an unreadable marker cannot identify this worker's account
-            if account is None:
+            if worker_account is None:
                 continue
-        account = account or _pm_config_dir(plan, snap)
-        if account not in worker_scans:
-            own_sources = dep_sources(plan, world, account)
+        worker_account = worker_account or _pm_config_dir(plan, snap)
+        if worker_account not in worker_scans:
+            own_sources = dep_sources(plan, world, worker_account)
             if own_sources is None:
                 continue
-            worker_scans[account] = own_sources, _dep_snaps(own_sources)
-        own_sources, own_snaps = worker_scans[account]
+            worker_scans[worker_account] = own_sources, _dep_snaps(own_sources)
+        own_sources, own_snaps = worker_scans[worker_account]
         for s in own_sources:
             cur, wb = own_snaps[s.key], wbase.get(s.key)
             if cur is None or wb is None or deps_mod.same(cur, wb):
