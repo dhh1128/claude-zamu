@@ -479,7 +479,7 @@ def test_plugin_cache_bump_with_same_skill_and_hooks_is_quiet(box, tmp_path):
     assert "session:" not in engine.deps_line(store.read(d))
 
 
-def test_plugin_installed_content_changes_even_when_recorded_sha_does_not(box, tmp_path):
+def test_plugin_installed_content_changes_even_when_recorded_sha_does_not(box, tmp_path, told):
     plugins = box.cdir / "plugins"
     plugins.mkdir()
     install = tmp_path / "cache"
@@ -493,18 +493,22 @@ def test_plugin_installed_content_changes_even_when_recorded_sha_does_not(box, t
         {"installPath": str(install), "gitCommitSha": "one"}]}}))
     plan, d = plan_at(tmp_path)
     engine.dep_baseline(plan, d, box.world())
+    worker(d, "running", engine.worker_dep_baseline(plan, box.world()))
     skill.write_text("v2")
     hook.write_text("v2")
     first = []
-    (line,), _ = engine.dep_pass(plan, d, box.world(), pm_notices=first)
+    wake, _ = engine.dep_pass(plan, d, box.world(), pm_notices=first)
+    line = next(ln for ln in wake if "zamu@zamu changed" in ln)
     assert "skill: zamu" in line and "session:" in line
     skill.write_text("v3")
     hook.write_text("v3")
     second = []
-    (same_line,), _ = engine.dep_pass(plan, d, box.world(), pm_notices=second)
+    wake, _ = engine.dep_pass(plan, d, box.world(), pm_notices=second)
+    same_line = next(ln for ln in wake if "zamu@zamu changed" in ln)
     assert same_line == line
     assert first[0][1] == second[0][1] == "plugin:zamu@zamu"
     assert first[0][2] != second[0][2]
+    assert len(told) == 2
 
 
 def test_a_shared_marketplace_counts_only_this_plugins_commits(box, tmp_path):

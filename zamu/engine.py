@@ -3654,7 +3654,7 @@ def _dep_snaps(sources: "list[deps_mod.Source]") -> dict[str, dict[str, Any] | N
 
 
 def _snap_id(snap: dict[str, Any]) -> str:
-    return str(snap.get("head") or snap.get("sha") or snap.get("hash") or "")
+    return deps_mod.notice_id(snap)
 
 
 def _pm_config_dir(plan: Plan, doc: dict[str, Any]) -> str:
