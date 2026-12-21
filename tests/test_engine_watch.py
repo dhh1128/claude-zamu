@@ -75,6 +75,16 @@ def test_deleted_worktree_without_an_item_does_not_page_this_plan(tmp_path):
                engine.reap(plan, tmp_path, Config(), _world(T0, [foreign]), go=False))
 
 
+def test_claimed_process_without_a_current_item_pages_its_worker_plan(tmp_path):
+    plan = _setup(tmp_path)
+    claimed = Proc(904, 1, "/elsewhere", 0, 10, "pytest", "", 60)
+    with store.transaction(tmp_path) as doc:
+        doc["workers"]["old"] = {"items": [], "worker": "dead",
+                                 "claimed_pids": [claimed.key]}
+    changes = engine.pulse(plan, tmp_path, Config(), _world(T0, [claimed]))["changes"]
+    assert any("leftover pid 904 (no item)" in line for line in changes)
+
+
 def test_a_scan_that_cannot_look_keeps_the_last_findings(tmp_path):
     plan = _setup(tmp_path)
     with store.transaction(tmp_path) as doc:

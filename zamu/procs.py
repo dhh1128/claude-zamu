@@ -87,6 +87,7 @@ class Finding:
     item: str           # owning item, or "" when it belongs to no item in the plan
     why: tuple[str, ...]
     reapable: bool      # true only when no live worker can be waiting on it
+    owner_plan: str = ""  # proven by a worker identity or this plan's recorded worktree
 
 
 WORKER_TOKEN = re.compile(r"(?:^|\s)zamu-worker:([^\s'\"]+)")
@@ -244,7 +245,8 @@ def analyse(procs: Iterable[Proc], trees: Mapping[str, tuple[str, str]],
         item, st = owner if owner else ("", "")
         reapable = (guard is not None and p.pid not in guard and p.orphan and not is_claude(p)
                     and (p.deleted or st in ("done", "abandoned", "dead", "retired")))
-        out.append(Finding(p, item, tuple(why), reapable))
+        owner_plan = identity[0] if identity else plan_name if owner else ""
+        out.append(Finding(p, item, tuple(why), reapable, owner_plan))
     return out
 
 

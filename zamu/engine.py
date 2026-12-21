@@ -1375,7 +1375,7 @@ def _leftovers(plan: Plan, plan_dir: Path, doc: dict[str, Any], sts: dict[str, s
                               protected=None if roots is None else procs_mod.protected_pids(ps, roots),
                               identities=worker_identities(plan, plan_dir, doc, sts),
                               plan_name=plan.name, pane_owners=pane_owners, claims=claims)
-    found = [f for f in found if f.item in plan.items]
+    found = [f for f in found if f.owner_plan == plan.name]
     doc["procs"] = procs_mod.next_cpu_record(ps, doc.get("procs", {}), epoch, t, claims=claims)
     before = {f["key"] for f in doc.get("leftovers", [])}
     doc["leftovers"] = [{"key": f.proc.key, "pid": f.proc.pid, "item": f.item,
