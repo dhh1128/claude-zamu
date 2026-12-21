@@ -365,9 +365,22 @@ def cmd_launch(args) -> int:
     cfg = config.load()
     w = world()
     ids = list(args.items)
+    override = (args.admit_override or "").strip()
     if args.ready:
-        ids += [i for i in engine.ready_to_fill(plan, d, cfg, w) if i not in ids]
+        selected, reasons = engine.ready_launch_plan(plan, d, cfg, w)
+        ids += [i for i in selected if i not in ids]
+        if selected and args.go and not args.items and plan.admit and not override:
+            reading = engine.plan_admit(plan, d, w)
+            if plan_admit.held(reading):
+                for iid in selected + list(reasons):
+                    print(f"# {iid}: admit hook held: {plan_admit.describe(reading)}")
+                return 0
+        for iid, reason in reasons.items():
+            if iid not in ids:
+                print(f"# {iid}: {reason}")
     if not ids:
+        if args.ready and reasons:
+            return 0
         doc = store.read(d)
         summary = render.summary(plan, doc, cfg, w.now())
         reasons = [x for x in summary['waiting'] if 'ready, waits' in x]
@@ -375,8 +388,6 @@ def cmd_launch(args) -> int:
         print("nothing to launch: " + ("; ".join(reasons + caps) if reasons or caps else
                                      "no ready build items, or no free slots."))
         return 0
-    launches = engine.prepare(plan, d, cfg, w, ids, relaunch=args.relaunch)
-    override = (args.admit_override or "").strip()
     gate = ""
     if plan.admit:
         # A dry run asks too, and says what it heard, but still prints the commands: a dry run
@@ -387,13 +398,28 @@ def cmd_launch(args) -> int:
             r = engine.plan_admit(plan, d, w)
             gate = (f", admit held ({plan_admit.describe(r)})" if plan_admit.held(r)
                     else ", admit yes") + (f", overridden ({override})" if override else "")
-    for ln in launches:
+    def show_launch(ln):
         print(f"# {ln.item}: worktree {ln.worktree}, session {ln.session}"
               + (" (resume)" if ln.resume else "")
               + f", tier {ln.tier or 'default'}, model {ln.model or 'default'}"
               + (f", reasoning {ln.reasoning_effort}" if ln.reasoning_effort else "") + gate)
         for s in ln.steps:
             print(s.shell())
+
+    if args.ready and args.go and not args.items:
+        for iid in ids:
+            try:
+                (ln,) = engine.prepare(plan, d, cfg, w, [iid])
+                show_launch(ln)
+                got = engine.commit_launch(plan, d, cfg, w, ln, admit_override=override)
+                print(f"# launched {ln.item} in pane {got.get('pane', '?')}")
+            except (engine.EngineError, ConfigError, LaunchError, OSError) as e:
+                print(f"# {iid}: {e}")
+        return 0
+
+    launches = engine.prepare(plan, d, cfg, w, ids, relaunch=args.relaunch)
+    for ln in launches:
+        show_launch(ln)
         if args.go:
             got = engine.commit_launch(plan, d, cfg, w, ln, admit_override=override)
             print(f"# launched {ln.item} in pane {got.get('pane', '?')}")

@@ -127,6 +127,9 @@ class Tick:
     rounds: list[str] = field(default_factory=list)
     budget_readings: dict = field(default_factory=dict)
     prelaunch_choices: list[tuple[str, str]] = field(default_factory=list)
+    ready_holds: dict[str, str] = field(default_factory=dict)
+    pass_holds: dict[str, str] = field(default_factory=dict)
+    pass_engines: set[str] = field(default_factory=set)
     plan_changed: bool = False
 
     @property
@@ -250,11 +253,19 @@ def tick(plan_dir: Path, cfg: config.Config, base_world: Callable[[], engine.Wor
                 (ln,) = engine.prepare(plan, plan_dir, cfg, w, [iid])
                 got = engine.commit_launch(plan, plan_dir, cfg, w, ln)
                 t.launched.append(f"{iid} (pane {got.get('pane', '?')})")
-            except engine.BusyError:
-                pass  # a later reading refused; next tick will reconsider admission
+                t.pass_engines.add(ln.engine)
+            except engine.BusyError as e:
+                t.pass_holds[iid] = str(e)  # a later reading refused; retry next tick
             except (config.ConfigError, engine.EngineError, LaunchError, OSError) as e:
                 t.errors.append(f"could not launch {iid}: {e}")
 
+    if launch and plan.autolaunch:
+        t.ready_holds = _ready_holds(plan, plan_dir, cfg, t,
+                                     admission_checked=bool(cfg.admission and t.launched),
+                                     launched_engines=t.pass_engines,
+                                     box_reading=w.box_admission,
+                                     box_refusal=next((why for why in t.pass_holds.values()
+                                                       if why.startswith("the box is busy")), ""))
     if finish:
         finish_tick(t, plan, plan_dir, cfg, w, notify)
     return t
@@ -444,6 +455,8 @@ def cycle(ref: str | None, cfg: config.Config, base_world: Callable[[], engine.W
 
     failed: set[tuple[str, str]] = set()
     launched_engines: set[str] = set()
+    admission_checked = False
+    box_refusal = ""
     while True:
         candidates = []
         for d, plan, w, t in entries:
@@ -470,6 +483,7 @@ def cycle(ref: str | None, cfg: config.Config, base_world: Callable[[], engine.W
                                                plan, doc, cfg, engine._budget_readings(cfg, w))
                                            if cfg.budgets else {})[0])
                 if cfg.budgets and selected in launched_engines:
+                    t.pass_holds[iid] = f"{selected} budget: one launch per pass"
                     continue
                 since = engine._parse(rec.get('parked', {}).get('at', '') if parked else
                                       rec.get('ready_since', ''))
@@ -480,16 +494,21 @@ def cycle(ref: str | None, cfg: config.Config, base_world: Callable[[], engine.W
             break
         candidates.sort(key=lambda c: (-int(c[0]), -c[1], c[2], c[3], c[4]))
         _, _, _, name, iid, d, plan, w, t, selected, parked = candidates[0]
+        admission_checked = admission_checked or bool(cfg.admission)
         try:
             (ln,) = engine.prepare(plan, d, cfg, w, [iid], parked=parked)
             got = engine.commit_launch(plan, d, cfg, w, ln)
             t.launched.append(f"{iid}{' resumed' if parked else ''} (pane {got.get('pane', '?')})")
             if selected:
                 launched_engines.add(selected)
-        except engine.BusyError:
+        except engine.BusyError as e:
+            t.pass_holds[iid] = str(e)
+            if str(e).startswith("the box is busy"):
+                box_refusal = str(e)
             failed.add((name, iid))
         except (engine.EngineError, LaunchError, OSError) as e:
             t.errors.append(f"could not {'resume' if parked else 'launch'} {iid}: {e}")
+            t.pass_holds[iid] = str(e)
             failed.add((name, iid))
         if cfg.admission:
             break  # load from a launch is not visible to admission until the next tick
@@ -518,11 +537,42 @@ def cycle(ref: str | None, cfg: config.Config, base_world: Callable[[], engine.W
                 if winner and used >= cap:
                     wait = {iid: winner for iid in graph.launchable(plan, graph.states(plan, doc))}
                 doc['priority_wait'] = wait
+            if plan.autolaunch:
+                t.ready_holds = _ready_holds(plan, d, cfg, t,
+                                             admission_checked=admission_checked,
+                                             launched_engines=launched_engines,
+                                             box_reading=w.box_admission,
+                                             box_refusal=box_refusal)
             finish_tick(t, plan, d, cfg, w, notify,
                         busy_page_allowed=plan.name == busy_winner if cfg.admission else True)
         except (store.StoreError, TimeoutError, OSError) as e:
             t.errors.append(str(e))
     return [t for _, _, _, t in entries]
+
+
+def _ready_holds(plan, plan_dir: Path, cfg: config.Config, t: Tick,
+                 *, admission_checked: bool = False,
+                 launched_engines: set[str] | None = None,
+                 box_reading: tuple[bool | None, str] | None = None,
+                 box_refusal: str = "") -> dict[str, str]:
+    """Read current gates for logging, without rerunning admission or budget probes."""
+    doc = store.read(plan_dir)
+    ready = graph.launchable(plan, graph.states(plan, doc))
+    if not ready:
+        return {}
+    reading = plan_admit.for_plan(plan.admit, doc.get("admit")) if plan.admit else None
+    if plan_admit.held(reading):
+        return {iid: f"admit hook held: {plan_admit.describe(reading)}" for iid in ready}
+    if box_refusal:
+        return {iid: box_refusal for iid in ready}
+    admission = doc.get("admission") if cfg.admission else None
+    box = (box_reading or ((admission.get("ok"), admission.get("why", ""))
+                           if admission is not None else (None, "admission not checked"))) if cfg.admission else None
+    _, reasons = engine.ready_launch_plan(plan, plan_dir, cfg, readings=t.budget_readings,
+                                           box=box, metered_this_pass=launched_engines)
+    return {iid: reasons.get(iid) or t.pass_holds.get(iid) or
+            ("box admission: one launch per pass" if admission_checked else
+             "no gate found; launch was not attempted") for iid in ready}
 
 
 def _busy_page_winner(entries: list[tuple], cfg: config.Config) -> str | None:
@@ -590,6 +640,7 @@ def run(ref: str | None, interval: float, oracle_interval: float, once: bool,
     signal.signal(signal.SIGTERM, _term)
     last_oracles = 0.0
     force_oracles: set[str] = set()
+    prior_holds: dict[tuple[str, str], str] = {}
     log(f"start: plans={ref or 'all'} interval={interval}s oracles every {oracle_interval}s")
     try:
         while not stop["now"]:
@@ -602,9 +653,14 @@ def run(ref: str | None, interval: float, oracle_interval: float, once: bool,
                           force_oracles=force_oracles)
             force_oracles = {t.plan for t in ticks if t.plan_changed}
             for t in ticks:
+                for iid, reason in t.ready_holds.items():
+                    if prior_holds.get((t.plan, iid)) != reason:
+                        log(f"ready {t.plan}/{iid}: {reason}")
                 if t.news:
                     log(t.digest())
                     news.append(t.digest())
+            prior_holds = {(t.plan, iid): reason for t in ticks
+                           for iid, reason in t.ready_holds.items()}
             if news and (exit_on_news or once):
                 out("\n".join(news))
                 return 0

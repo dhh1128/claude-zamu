@@ -75,6 +75,8 @@ class World:
     #: Admit readings this World has already taken, by plan directory. A World lives for one
     #: command or one watcher tick, so a plan's hook runs at most once in either.
     admit_seen: dict = field(default_factory=dict)
+    #: Last box admission reading in this command or watcher tick, including an unreadable one.
+    box_admission: tuple[bool | None, str] | None = None
     #: The tool sources a plan depends on (deps.discover by default), for dependency drift.
     dep_sources: "Callable[[Plan], list[deps_mod.Source]] | None" = None
     which: Callable[[str], "str | None"] = deps_mod.default_which
@@ -1960,13 +1962,17 @@ def admit(cfg: Config, world: World) -> tuple[bool | None, str]:
     try:
         rc, out, err = world.run(list(cfg.admission))
     except (OSError, Exception) as e:  # noqa: BLE001 -- a missing command is "could not look"
-        return None, f"admission check could not run: {e}"
-    text = (out or err).strip()
-    if rc == 0:
-        return True, text
-    if rc == 75:
-        return False, text.removeprefix("not now: ")
-    return None, f"admission check failed (exit {rc}): {text}"
+        result = None, f"admission check could not run: {e}"
+    else:
+        text = (out or err).strip()
+        if rc == 0:
+            result = True, text
+        elif rc == 75:
+            result = False, text.removeprefix("not now: ")
+        else:
+            result = None, f"admission check failed (exit {rc}): {text}"
+    world.box_admission = result
+    return result
 
 
 def plan_admit(plan: Plan, plan_dir: Path, world: World, *, force: bool = False) -> dict[str, Any]:
@@ -2221,43 +2227,114 @@ def revive(plan: Plan, plan_dir: Path, cfg: Config, world: World, iid: str,
     return got
 
 
-def ready_to_fill(plan: Plan, plan_dir: Path, cfg: Config,
-                  world: World | None = None, *, all_candidates: bool = False) -> list[str]:
-    """Ready build items that fit the free slots. With an admission command, at most one, and
-    only if the box admits it: a launch does not load the box until the worker gets going, so
-    filling every slot on one reading would admit them all against the same idle moment."""
+def ready_launch_plan(plan: Plan, plan_dir: Path, cfg: Config,
+                      world: World | None = None, *, readings: dict | None = None,
+                      box: tuple[bool | None, str] | None = None,
+                      metered_this_pass: set[str] | None = None) -> tuple[list[str], dict[str, str]]:
+    """Provisional launches and one current gate for each remaining ready build item."""
     doc = store.read(plan_dir)
     used, cap = slots(plan, doc, cfg)
-    if used >= cap:
-        return []
     load = engine_load(plan, doc)
-    ready = [i for i in graph.launchable(plan, graph.states(plan, doc))
-             if any(e in cfg.engines and (e not in cfg.engine_caps or
-                    load.get(e, 0) < cfg.engine_caps[e])
-                    for e in plan.items[i].engines)]
-    if ready and cfg.admission and world is not None:
-        ok, _why = admit(cfg, world)
-        if ok is False:
-            return []
-    raw = (_budget_readings(cfg, world) if world is not None and cfg.budgets else
-           (budgets.read() or {}))
-    readings = plan_budget_readings(plan, doc, cfg, raw)
-    usable = []
+    ready = sorted(graph.launchable(plan, graph.states(plan, doc)),
+                   key=lambda i: (_parse(doc['items'].get(i, {}).get('ready_since', ''))
+                                  or dt.datetime.max.replace(tzinfo=dt.timezone.utc), i))
+    if not ready:
+        return [], {}
+    if box is not None:
+        box_ok, box_why = box
+    elif cfg.admission:
+        box_ok, box_why = (admit(cfg, world) if world is not None and used < cap
+                           else (None, "admission not checked"))
+    else:
+        box_ok, box_why = True, ""
+    if readings is None:
+        raw = (_budget_readings(cfg, world) if world is not None and cfg.budgets
+               else (budgets.read() or {}))
+        readings = plan_budget_readings(plan, doc, cfg, raw)
+    selected: list[str] = []
+    planned_engines: dict[str, str] = {}
+    reasons: dict[str, str] = {}
+    metered: set[str] = set(metered_this_pass or ())
     for iid in ready:
         it = plan.items[iid]
-        chosen, _ = _choose(it, cfg, load, readings)
-        if chosen:
-            try:
-                cfg.model_for(chosen, it.tier, it.model)
-            except ConfigError:
+        if used >= cap:
+            reasons[iid] = f"{used} of {cap} slots used"
+            continue
+        available = tuple(e for e in it.engines if e not in metered)
+        chosen, why = _choose(it, cfg, load, readings)
+        if chosen and chosen in metered:
+            alternate, _ = budgets.choice(available, cfg, load, readings)
+            if alternate:
+                chosen = alternate
+            else:
+                reasons[iid] = f"{chosen} budget: one launch per pass"
                 continue
-            usable.append(iid)
-    ready = usable
-    ready.sort(key=lambda i: (_parse(doc['items'].get(i, {}).get('ready_since', ''))
-                              or dt.datetime.max.replace(tzinfo=dt.timezone.utc), i))
+        if not chosen:
+            for name in it.engines:
+                engine_cap = cfg.engine_caps.get(name)
+                if engine_cap is None or load.get(name, 0) < engine_cap:
+                    continue
+                holders = engine_holders(plan, doc, name)
+                holders += [other for other, selected_engine in planned_engines.items()
+                            if selected_engine == name]
+                why = why.replace(f"{name}: cap {engine_cap} reached",
+                                  f"{name} cap {engine_cap} held by "
+                                  + (", ".join(holders) if holders else "no worker (cap is zero)"))
+            reasons[iid] = f"engine: {why}"
+            continue
+        try:
+            cfg.model_for(chosen, it.tier, it.model)
+        except ConfigError as e:
+            reasons[iid] = str(e)
+            continue
+        if box_ok is False:
+            reasons[iid] = box_why or "box admission refused"
+            continue
+        if cfg.admission and selected:
+            reasons[iid] = "box admission: one launch per pass"
+            continue
+        selected.append(iid)
+        planned_engines[iid] = chosen
+        used += 1
+        load[chosen] = load.get(chosen, 0) + 1
+        if chosen in cfg.budgets:
+            metered.add(chosen)
+    return selected, reasons
+
+
+def ready_launch_reasons(plan: Plan, plan_dir: Path, cfg: Config,
+                         world: World | None = None) -> dict[str, str]:
+    return ready_launch_plan(plan, plan_dir, cfg, world)[1]
+
+
+def ready_to_fill(plan: Plan, plan_dir: Path, cfg: Config,
+                  world: World | None = None, *, all_candidates: bool = False) -> list[str]:
+    """Ready build items that can be considered for this pass."""
     if all_candidates:
-        return ready
-    return ready[:1] if cfg.admission or cfg.budgets else ready[:max(cap - used, 0)]
+        # The global scheduler allocates one candidate at a time across plans. It rechecks
+        # current slots and budgets after each launch, so do not reserve this plan's slots here.
+        doc = store.read(plan_dir)
+        used, cap = slots(plan, doc, cfg)
+        if used >= cap:
+            return []
+        load = engine_load(plan, doc)
+        raw = (_budget_readings(cfg, world) if world is not None and cfg.budgets
+               else (budgets.read() or {}))
+        readings = plan_budget_readings(plan, doc, cfg, raw)
+        out = []
+        for iid in graph.launchable(plan, graph.states(plan, doc)):
+            chosen, _ = _choose(plan.items[iid], cfg, load, readings)
+            if chosen:
+                try:
+                    cfg.model_for(chosen, plan.items[iid].tier, plan.items[iid].model)
+                except ConfigError:
+                    continue
+                out.append(iid)
+        if out and cfg.admission and world is not None and admit(cfg, world)[0] is False:
+            return []
+        return sorted(out, key=lambda i: (_parse(doc['items'].get(i, {}).get('ready_since', ''))
+                                          or dt.datetime.max.replace(tzinfo=dt.timezone.utc), i))
+    return ready_launch_plan(plan, plan_dir, cfg, world)[0]
 
 
 def commit_launch(plan: Plan, plan_dir: Path, cfg: Config, world: World,

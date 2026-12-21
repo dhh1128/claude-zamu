@@ -215,7 +215,7 @@ def test_4_the_concurrency_cap_holds(w):
 
     r = w.zamu("launch", b["launchable"][0], env=cap, check=False)
     assert r.returncode == 2 and "2 of 2 workers are live" in r.stderr
-    assert "nothing to launch" in w.zamu("launch", "--ready", env=cap).stdout
+    assert f"{b['launchable'][0]}: 2 of 2 slots used" in w.zamu("launch", "--ready", env=cap).stdout
     assert len(w.calls("tmux")) == 2
 
     # A worker that finishes frees its slot.
@@ -785,6 +785,6 @@ def test_an_engine_cap_holds_across_plans_and_other_engines_still_launch(w):
     assert "claude cap 1 held by app-decisions" in w.zamu("launch", "--ready").stdout
     p.write_text(p.read_text().replace('engine = ["claude", "gemini"]', 'engine = "codex"'))
     assert " codex -c 'projects." in w.zamu("launch", "core-lib").stdout
-    # --ready skips claude items while claude is at its cap, and still offers codex ones.
+    # --ready explains the held claude item and still offers the codex item.
     out = w.zamu("launch", "--ready").stdout
-    assert "core-lib" in out and "relay-lib" not in out
+    assert "core-lib: worktree" in out and "relay-lib: engine: claude cap 1 held by app-decisions" in out
