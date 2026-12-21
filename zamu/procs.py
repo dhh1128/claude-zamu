@@ -104,6 +104,11 @@ def is_claude_background_shell(p: Proc) -> bool:
             and "source " in p.cmd and ".claude/shell-snapshots/snapshot-bash-" in p.cmd)
 
 
+def is_ssh_controlmaster_mux(p: Proc) -> bool:
+    """An idle OpenSSH multiplexing master, identified by its process title."""
+    return p.cmd.startswith("ssh: ") and p.cmd.endswith(" [mux]")
+
+
 def protected_pids(procs: Iterable[Proc], roots: Iterable[int]) -> set[int]:
     """Every process at or below the given roots -- tmux pane processes -- plus every claude.
     Nothing in this set is ever reaped."""

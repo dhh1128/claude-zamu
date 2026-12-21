@@ -82,6 +82,20 @@ def test_busy_tree_and_merge_lock_prevent_parking(tmp_path):
     assert not any(c[:2] == ["tmux", "kill-window"] for c in calls)
 
 
+def test_ssh_controlmaster_mux_does_not_hold_a_waiting_pane_open(tmp_path):
+    plan, _ = setup_worker(tmp_path)
+    calls = []
+    first = world(T0, calls)
+    second = world(T0 + dt.timedelta(minutes=31), calls)
+    for w in (first, second):
+        base = w.scan()
+        w.scan = lambda base=base: [*base, Proc(3, 2, "/r", 0, 103,
+                                              "ssh: /home/daniel/.ssh/ctl [mux]")]
+    engine.park_due(plan, tmp_path, Config(park_after_minutes=30), first)
+    changes = engine.park_due(plan, tmp_path, Config(park_after_minutes=30), second)
+    assert changes == ["a parked: approve Q-1234"]
+
+
 def test_resume_after_ask_dissolves_reuses_session_and_takes_slot(tmp_path):
     plan, _ = setup_worker(tmp_path)
     calls = []

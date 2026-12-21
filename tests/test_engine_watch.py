@@ -59,6 +59,22 @@ def test_an_orphaned_suite_is_reported_with_its_idleness_and_owner(tmp_path):
     assert "pids 901" in line and "tell its worker" in line
 
 
+def test_deleted_worktree_without_an_item_does_not_page_this_plan(tmp_path):
+    plan = _setup(tmp_path)
+    foreign = Proc(903, 1, "/other/.worktrees/gone (deleted)", 0, 9, "exec bash", "", 60)
+    with store.transaction(tmp_path) as doc:
+        doc.setdefault("procs", {})[foreign.key] = {"cpu": foreign.cpu,
+                                                     "since": T0.timestamp() - 3600}
+    res = engine.pulse(plan, tmp_path, Config(), _world(T0, [foreign]))
+    assert not any("leftover" in line for line in res["changes"])
+    doc = store.read(tmp_path)
+    assert doc["leftovers"] == []
+    assert not any("leftover" in line for line in
+                   render.summary(plan, doc, Config(), T0)["attention"])
+    assert any("pid 903 [no item]" in line for line in
+               engine.reap(plan, tmp_path, Config(), _world(T0, [foreign]), go=False))
+
+
 def test_a_scan_that_cannot_look_keeps_the_last_findings(tmp_path):
     plan = _setup(tmp_path)
     with store.transaction(tmp_path) as doc:

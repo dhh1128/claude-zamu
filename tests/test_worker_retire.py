@@ -361,6 +361,15 @@ def test_retire_refuses_while_a_process_works_inside_the_tree(tmp_path):
     assert tree.exists()
 
 
+def test_retire_ignores_an_ssh_controlmaster_mux_in_the_tree(tmp_path):
+    plan, _, tree, _ = paneless_session_worker(tmp_path, set())
+    mux = procs_mod.Proc(pid=4242, ppid=1, cwd=str(tree), cpu=0, start=1,
+                         cmd="ssh: /home/daniel/.ssh/ctl [mux]")
+    world = engine.World(now=lambda: NOW, coord=BoardCoord(set()), scan=lambda: [mux])
+    engine.worker_retire(plan, tmp_path, world, "cx")
+    assert not tree.exists()
+
+
 def test_retire_refuses_a_tree_holding_ignored_work(tmp_path):
     plan, repo, tree = setup_worker(tmp_path)
     (repo / ".gitignore").write_text(".ignored/\n__pycache__/\n")

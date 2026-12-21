@@ -300,6 +300,7 @@ def park_due(plan: Plan, plan_dir: Path, cfg: Config, world: World, *,
             activity = world.pane_activity(pane)
             if tree is None or activity is None:
                 continue
+            tree = [p for p in tree if not procs_mod.is_ssh_controlmaster_mux(p)]
             # The root shell and engine are expected. An extra process can be a merge/CI
             # tool waiting on the world; an idle CPU reading must never hide that work.
             signature = {p.key: p.cpu for p in tree}
@@ -1374,6 +1375,7 @@ def _leftovers(plan: Plan, plan_dir: Path, doc: dict[str, Any], sts: dict[str, s
                               protected=None if roots is None else procs_mod.protected_pids(ps, roots),
                               identities=worker_identities(plan, plan_dir, doc, sts),
                               plan_name=plan.name, pane_owners=pane_owners, claims=claims)
+    found = [f for f in found if f.item in plan.items]
     doc["procs"] = procs_mod.next_cpu_record(ps, doc.get("procs", {}), epoch, t, claims=claims)
     before = {f["key"] for f in doc.get("leftovers", [])}
     doc["leftovers"] = [{"key": f.proc.key, "pid": f.proc.pid, "item": f.item,
@@ -2382,6 +2384,7 @@ def worker_retire(plan: Plan, plan_dir: Path, world: World, wid: str,
                             spared.add(p.pid)
                             grew = True
             inside = [p for p in table if p.pid not in spared
+                      and not procs_mod.is_ssh_controlmaster_mux(p)
                       and procs_mod.under(p.path, str(Path(tree).resolve()))]
             if inside:
                 pids = ", ".join(f"{p.pid} ({p.cmd.split()[0] if p.cmd else '?'})" for p in inside[:5])
@@ -2402,7 +2405,8 @@ def worker_retire(plan: Plan, plan_dir: Path, world: World, wid: str,
         deadline = world.monotonic() + 3
         while True:
             table = world.scan()
-            left = [p for p in (table or []) if procs_mod.under(p.path, str(Path(tree).resolve()))]
+            left = [p for p in (table or []) if not procs_mod.is_ssh_controlmaster_mux(p)
+                    and procs_mod.under(p.path, str(Path(tree).resolve()))]
             if table is None or not left or world.monotonic() >= deadline:
                 break
             remaining = deadline - world.monotonic()
@@ -2427,7 +2431,8 @@ def worker_retire(plan: Plan, plan_dir: Path, world: World, wid: str,
             if table is None:
                 raise EngineError(f"cannot read the process table to check that nothing works "
                                   f"inside worker {wid}'s worktree; not removing it.")
-            left = [p for p in table if procs_mod.under(p.path, str(Path(tree).resolve()))]
+            left = [p for p in table if not procs_mod.is_ssh_controlmaster_mux(p)
+                    and procs_mod.under(p.path, str(Path(tree).resolve()))]
             if left:
                 pids = ", ".join(f"{p.pid} ({p.cmd.split()[0] if p.cmd else '?'})" for p in left[:5])
                 raise EngineError(f"processes are working inside worker {wid}'s worktree: {pids}; "
