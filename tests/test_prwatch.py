@@ -312,7 +312,8 @@ def test_plan_watch_remembers_terminal_pr_after_item_finishes(plan_dir, terminal
     assert store.read(plan_dir)["prs"]["org/lib#360"]["state"] == terminal
 
 
-def test_item_ack_does_not_resurface_when_plan_watch_takes_over(plan_dir):
+@pytest.mark.parametrize("ack_first", [False, True])
+def test_item_news_does_not_resurface_when_plan_watch_takes_over(plan_dir, ack_first):
     (plan_dir / "plan.toml").write_text(
         '[plan]\nwatch_prs = ["org/lib#360"]\n'
         '[items.a]\ntitle="A"\nkind="build"\nrepo="/r"\noracle="manual"\n'
@@ -322,7 +323,8 @@ def test_item_ack_does_not_resurface_when_plan_watch_takes_over(plan_dir):
     gh = GH(node(comments={"nodes": [comment("c1", "sam", "2026-11-28T11:00:00Z")]}))
     first = engine.pulse(plan, plan_dir, config.load(), world(gh, coord, T0))
     assert "a: PR org/lib#360 sam commented" in first["changes"]
-    engine.pr_ack(plan, plan_dir, world(gh, coord, T0), "a")
+    if ack_first:
+        engine.pr_ack(plan, plan_dir, world(gh, coord, T0), "a")
     engine.mark(plan, plan_dir, world(gh, coord, T0), "a", "done", "item complete")
 
     later = T0 + dt.timedelta(hours=1)
