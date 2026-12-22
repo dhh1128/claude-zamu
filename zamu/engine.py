@@ -111,7 +111,7 @@ def _require_workspace_trust(ln: launch_mod.Launch, world: World) -> None:
     state = trust_mod.state_path(ln.claude_config_dir)
     setup = [step.shell() for step in ln.steps if step.argv[:2] == ("git", "-C")]
     env = (["env", "-u", "CLAUDE_CONFIG_DIR"] if
-           not ln.claude_config_dir or Path(ln.claude_config_dir) == Path.home() / ".claude" else
+           not ln.claude_config_dir or Path(ln.claude_config_dir).expanduser() == Path.home() / ".claude" else
            ["env", f"CLAUDE_CONFIG_DIR={ln.claude_config_dir}"])
     setup.append(f"cd {shlex.quote(ln.worktree)} && {shlex.join([*env, 'claude'])}")
     reason = "not trusted" if verdict is False else f"trust state {state} is unreadable"

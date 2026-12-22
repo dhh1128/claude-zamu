@@ -9,7 +9,7 @@ from pathlib import Path
 
 import pytest
 
-from zamu import engine, store
+from zamu import engine, launch, store
 from zamu.trust import workspace_trusted as real_workspace_trusted
 from zamu.config import Config
 from zamu.plan import parse
@@ -106,3 +106,20 @@ def test_direct_claude_uses_effective_environment_account(tmp_path):
         engine.prepare(plan, tmp_path, Config(engines={"claude": ("claude",)}), world, ["a"])
     assert checked == [(os.environ["CLAUDE_CONFIG_DIR"],
                         str(repo / ".worktrees" / "a"))]
+
+
+def test_tilde_default_account_uses_unset_environment_for_trust_and_launch(tmp_path):
+    plan = parse('[items.a]\ntitle="A"\nkind="build"\nrepo="/repo"\n'
+                 'oracle="manual"\n', tmp_path / "plan.toml")
+    ln = launch.Launch("a", "sid", "/repo", "", False, claude_config_dir="~/.claude")
+    world = engine.World(workspace_trust=lambda account, root: False)
+    with pytest.raises(engine.EngineError) as error:
+        engine._require_workspace_trust(ln, world)
+    assert "env -u CLAUDE_CONFIG_DIR claude" in str(error.value)
+    pm = launch.plan_pm_launch(plan, "/repo", "session", ("claude",), "~/.claude")
+    worker = launch.plan_launch(plan, plan.items["a"], tmux_session="session",
+                                claude=("claude",), default_branch="main",
+                                worktree_exists=True, branch_exists=False,
+                                config_dir="~/.claude")
+    assert "env -u CLAUDE_CONFIG_DIR claude" in pm.steps[-1].shell()
+    assert "env -u CLAUDE_CONFIG_DIR claude" in worker.steps[-1].shell()

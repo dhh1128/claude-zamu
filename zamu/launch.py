@@ -109,7 +109,7 @@ def plan_pm_launch(plan: Plan, repo: str, tmux_session: str, claude: Sequence[st
               f"`zamu pulse --plan {shlex.quote(plan.name)}`. Continue from the plan's "
               "on-disk state and brief; this is a fresh session.")
     account_env = (["env", "-u", "CLAUDE_CONFIG_DIR"] if
-                   config_dir and Path(config_dir) == Path.home() / ".claude" else
+                   config_dir and Path(config_dir).expanduser() == Path.home() / ".claude" else
                    ["env", f"CLAUDE_CONFIG_DIR={config_dir}"] if config_dir else [])
     # claude-acct chooses from cwd and would override a declared plan account.
     command = (["claude", *claude[1:]] if config_dir and claude and
@@ -167,7 +167,7 @@ def plan_launch(plan: Plan, it: Item, *, tmux_session: str, claude: Sequence[str
             # The default account keeps CLAUDE_CONFIG_DIR unset, since Claude stores its
             # credentials differently in that case.
             account_env = (["env", "-u", "CLAUDE_CONFIG_DIR"] if
-                           Path(config_dir) == Path.home() / ".claude" else
+                           Path(config_dir).expanduser() == Path.home() / ".claude" else
                            ["env", f"CLAUDE_CONFIG_DIR={config_dir}"])
             cmd = account_env + cmd
     else:
