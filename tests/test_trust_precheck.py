@@ -20,11 +20,12 @@ from fakes import make_repo
 NOW = dt.datetime(2026, 12, 21, 12, tzinfo=dt.timezone.utc)
 
 
-def test_trust_state_is_per_account_and_exact_workspace(tmp_path):
+def test_trust_state_inherits_from_ancestor_in_each_account(tmp_path):
     home = tmp_path / "home"
     home.mkdir()
     parent = tmp_path / "repo"
     child = parent / ".worktrees" / "child"
+    elsewhere = tmp_path / "elsewhere"
     (home / ".claude.json").write_text(json.dumps({"projects": {
         str(parent): {"hasTrustDialogAccepted": True},
         str(child): {"hasTrustDialogAccepted": False}}}))
@@ -33,11 +34,38 @@ def test_trust_state_is_per_account_and_exact_workspace(tmp_path):
     (other / ".claude.json").write_text(json.dumps({"projects": {
         str(parent): {"hasTrustDialogAccepted": True}}}))
     assert real_workspace_trusted("", str(parent), home=home) is True
-    assert real_workspace_trusted("", str(child), home=home) is False
+    assert real_workspace_trusted("", str(child), home=home) is True
+    assert real_workspace_trusted("", str(elsewhere), home=home) is False
     assert real_workspace_trusted(str(other), str(parent), home=home) is True
-    assert real_workspace_trusted(str(other), str(child), home=home) is False
+    assert real_workspace_trusted(str(other), str(child), home=home) is True
+    assert real_workspace_trusted(str(other), str(elsewhere), home=home) is False
     (other / ".claude.json").write_text("not JSON")
     assert real_workspace_trusted(str(other), str(parent), home=home) is None
+
+
+def test_malformed_ancestor_does_not_hide_trusted_parent(tmp_path):
+    home = tmp_path / "home"
+    home.mkdir()
+    parent = tmp_path / "repo"
+    child = parent / ".worktrees" / "child"
+    (home / ".claude.json").write_text(json.dumps({"projects": {
+        str(parent): {"hasTrustDialogAccepted": True},
+        str(child): {"hasTrustDialogAccepted": "unknown"}}}))
+    assert real_workspace_trusted("", str(child), home=home) is True
+    (home / ".claude.json").write_text(json.dumps({"projects": {
+        str(parent): {"hasTrustDialogAccepted": "unknown"},
+        str(child): {"hasTrustDialogAccepted": False}}}))
+    assert real_workspace_trusted("", str(child), home=home) is None
+
+
+def test_trust_paths_are_normalized_without_resolving_symlinks(tmp_path):
+    home = tmp_path / "home"
+    home.mkdir()
+    parent = tmp_path / "repo"
+    child = parent / ".worktrees" / "child"
+    (home / ".claude.json").write_text(json.dumps({"projects": {
+        str(parent) + "/.": {"hasTrustDialogAccepted": True}}}))
+    assert real_workspace_trusted("", str(child / ".." / "child"), home=home) is True
 
 
 def test_worker_dry_run_refuses_untrusted_new_worktree_before_creation(tmp_path):
