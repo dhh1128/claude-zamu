@@ -17,7 +17,7 @@ T0 = dt.datetime(2026, 10, 12, 12, 0, tzinfo=dt.timezone.utc)
 
 def test_watch_default_interval_limits_steady_cpu_share():
     args = cli.build_parser().parse_args(['watch', '--once'])
-    assert args.interval == 75.0
+    assert args.interval == 100.0
 
 
 def test_watch_dry_run_is_one_read_only_snapshot_pass(tmp_path):

@@ -876,7 +876,7 @@ def build_parser() -> argparse.ArgumentParser:
     s = sub.add_parser("watch", help="the mechanical loop: pulse, autolaunch, wake PMs only "
                        "with news (all plans unless --plan)")
     plan_arg(s)
-    s.add_argument("--interval", type=float, default=75.0, help="seconds between ticks")
+    s.add_argument("--interval", type=float, default=100.0, help="seconds between ticks")
     s.add_argument("--oracle-interval", type=float, default=300.0,
                    help="seconds between oracle and pin checks, which may call gh or git")
     s.add_argument("--once", action="store_true", help="one tick, print any news, exit")
