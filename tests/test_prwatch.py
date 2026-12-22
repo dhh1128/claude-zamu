@@ -286,6 +286,54 @@ def test_plan_level_prs_are_watched_until_they_close_and_ack_clears_them(plan_di
     assert gh.calls == 3
 
 
+@pytest.mark.parametrize("terminal,phrase", [("MERGED", "merged"),
+                                              ("CLOSED", "closed without merging")])
+def test_plan_watch_remembers_terminal_pr_after_item_finishes(plan_dir, terminal, phrase):
+    (plan_dir / "plan.toml").write_text(
+        '[plan]\nwatch_prs = ["org/lib#360"]\n'
+        '[items.a]\ntitle="A"\nkind="build"\nrepo="/r"\noracle="manual"\n'
+        'watch_prs = ["org/lib#360"]\n')
+    plan = load(plan_dir)
+    coord, gh = FakeCoord(), GH(node())
+    engine.pulse(plan, plan_dir, config.load(), world(gh, coord, T0))
+    gh.node = node(state=terminal)
+    at = T0 + dt.timedelta(hours=1)
+    first = engine.pulse(plan, plan_dir, config.load(), world(gh, coord, at))
+    assert f"a: PR org/lib#360 {phrase}" in first["changes"]
+    engine.mark(plan, plan_dir, world(gh, coord, at), "a", "done", "item complete")
+
+    after = engine.pulse(plan, plan_dir, config.load(), world(gh, coord,
+                         at + dt.timedelta(hours=1)))
+    again = engine.pulse(plan, plan_dir, config.load(), world(gh, coord,
+                         at + dt.timedelta(hours=2)))
+
+    assert not [line for pass_ in (after, again) for line in pass_["changes"] if "PR org/lib#360" in line]
+    assert gh.calls == 2
+    assert store.read(plan_dir)["prs"]["org/lib#360"]["state"] == terminal
+
+
+def test_item_ack_does_not_resurface_when_plan_watch_takes_over(plan_dir):
+    (plan_dir / "plan.toml").write_text(
+        '[plan]\nwatch_prs = ["org/lib#360"]\n'
+        '[items.a]\ntitle="A"\nkind="build"\nrepo="/r"\noracle="manual"\n'
+        'watch_prs = ["org/lib#360"]\n')
+    plan = load(plan_dir)
+    coord = FakeCoord()
+    gh = GH(node(comments={"nodes": [comment("c1", "sam", "2026-11-28T11:00:00Z")]}))
+    first = engine.pulse(plan, plan_dir, config.load(), world(gh, coord, T0))
+    assert "a: PR org/lib#360 sam commented" in first["changes"]
+    engine.pr_ack(plan, plan_dir, world(gh, coord, T0), "a")
+    engine.mark(plan, plan_dir, world(gh, coord, T0), "a", "done", "item complete")
+
+    later = T0 + dt.timedelta(hours=1)
+    after = engine.pulse(plan, plan_dir, config.load(), world(gh, coord, later))
+
+    assert not [line for line in after["changes"] if "PR org/lib#360" in line]
+    assert not [line for line in render.summary(plan, store.read(plan_dir), config.load(), later)["attention"]
+                if "org/lib#360" in line]
+    assert store.read(plan_dir)["prs"]["org/lib#360"]["items"] == []
+
+
 def test_cadence_is_configurable_and_oracle_free_pulses_never_query(plan_dir, tmp_path):
     (tmp_path / "config.toml").write_text("pr_watch_minutes = 120\n")
     coord = FakeCoord()

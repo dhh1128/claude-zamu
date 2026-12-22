@@ -259,6 +259,7 @@ def read_all(plan, doc: dict[str, Any], sts: dict[str, str], run: oracles.Runner
              cwd: str) -> dict[str, Any]:
     """Outside the plan lock: one query per repo. Returns what `apply` needs."""
     owners = watched(plan, doc, sts)
+    plan_refs = {r for spec in plan.watch_prs if (r := ref(spec))}
     by_repo: dict[str, list[int]] = {}
     for r in owners:
         repo, num = split(r)
@@ -268,7 +269,7 @@ def read_all(plan, doc: dict[str, Any], sts: dict[str, str], run: oracles.Runner
         viewer, got = fetch(repo, nums, run, cwd)
         for n, v in got.items():
             results[f"{repo}#{n}"] = (viewer, v)
-    return {"owners": owners, "results": results}
+    return {"owners": owners, "results": results, "plan_refs": plan_refs}
 
 
 def _last_report(doc: dict[str, Any], iid: str) -> dt.datetime | None:
@@ -294,6 +295,7 @@ def apply(doc: dict[str, Any], reads: dict[str, Any], now: dt.datetime, stale_da
     failed is retried on the next pass rather than forgotten.
     """
     prs = doc.setdefault("prs", {})
+    plan_refs = reads.get("plan_refs", set())
     out: list[str] = []
     events: list[tuple[str, str]] = []
     for r, (viewer, got) in reads["results"].items():
@@ -321,7 +323,10 @@ def apply(doc: dict[str, Any], reads: dict[str, Any], now: dt.datetime, stale_da
             continue
         rec["items"] = items
         rec["checked"] = iso
-        news = list((old or {}).get("news", []))
+        # An item completion can hand this PR to the plan-level watch. Its earlier news was
+        # already delivered under that same PR ref; it must not become fresh plan attention.
+        handoff = bool(old and old.get("items") and not items and r in plan_refs)
+        news = [dict(n, acked=True) if handoff else n for n in (old or {}).get("news", [])]
         for phrase, should_act in phrases:
             out.append(f"{who}: PR {r} {phrase}")
             events += [(i, f"PR {r} {phrase}") for i in items or [""]]
@@ -333,7 +338,10 @@ def apply(doc: dict[str, Any], reads: dict[str, Any], now: dt.datetime, stale_da
                        or any(pending(n, i, doc) for i in items or [""])]
         prs[r] = rec
     for r in [r for r, rec in prs.items() if rec.get("items") and r not in reads["owners"]]:
-        del prs[r]  # its items finished; a plan-level record stays, to remember it closed
+        if r in plan_refs and prs[r].get("state") in ("MERGED", "CLOSED"):
+            prs[r]["items"] = []  # terminal plan watch: retain its PR-keyed history
+        else:
+            del prs[r]  # its items finished and the plan does not retain this PR
     watch = doc.setdefault("pr_watch", {})
     watch["last_pass"] = iso
     # One quick second look confirms a failure without waiting a full day; a blip clears there.
