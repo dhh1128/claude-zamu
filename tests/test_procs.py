@@ -80,6 +80,25 @@ def test_live_worker_processes_are_absent_even_in_deleted_worktree():
                          plan_name="plan") == []
 
 
+def test_session_identity_skips_regex_for_absent_ids(monkeypatch):
+    p = P(73, "/elsewhere", ppid=1, cmd="helper --session xabcx")
+    p = procs.Proc(p.pid, p.ppid, p.cwd, p.cpu, p.start, p.cmd, p.parent_cmd,
+                   p.age_minutes, environ="LONG=" + "q" * 10000)
+    identities = {f"session:sid-{n}": ("plan", "a", "live") for n in range(100)}
+    identities["session:abc"] = ("plan", "a", "live")
+    searched = []
+    original = procs.re.search
+
+    def counted(pattern, text):
+        searched.append(pattern)
+        return original(pattern, text)
+
+    monkeypatch.setattr(procs.re, "search", counted)
+    assert procs.analyse([p], {}, {}, 3600, 30, identities=identities,
+                         plan_name="plan") == []
+    assert searched == [r"(?<![\w-])abc(?![\w-])"]
+
+
 def test_pane_descendant_is_owned_despite_a_different_cwd():
     ps = [P(70, "/", ppid=1, cmd="pane shell"),
           P(71, WT + " (deleted)", ppid=70, cmd="pytest")]

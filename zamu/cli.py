@@ -633,6 +633,12 @@ def cmd_reap(args) -> int:
 def cmd_watch(args) -> int:
     from . import watch
     try:
+        if args.dry_run:
+            ticks = watch.dry_run(args.plan, config.load(), world)
+            for t in ticks:
+                print(f"{t.plan}: {'skipped' if t.skipped else 'checked'}"
+                      + (f"; errors: {'; '.join(t.errors)}" if t.errors else ""))
+            return 1 if any(t.errors for t in ticks) else 0
         return watch.run(args.plan, args.interval, args.oracle_interval, args.once,
                          args.exit_on_news, world)
     except watch.AlreadyRunning as e:
@@ -870,10 +876,12 @@ def build_parser() -> argparse.ArgumentParser:
     s = sub.add_parser("watch", help="the mechanical loop: pulse, autolaunch, wake PMs only "
                        "with news (all plans unless --plan)")
     plan_arg(s)
-    s.add_argument("--interval", type=float, default=30.0, help="seconds between ticks")
+    s.add_argument("--interval", type=float, default=75.0, help="seconds between ticks")
     s.add_argument("--oracle-interval", type=float, default=300.0,
                    help="seconds between oracle and pin checks, which may call gh or git")
     s.add_argument("--once", action="store_true", help="one tick, print any news, exit")
+    s.add_argument("--dry-run", action="store_true",
+                   help="one read-only quiet pass on a copy of current plan state; deliver nothing")
     s.add_argument("--exit-on-news", action="store_true",
                    help="print the news and exit instead of messaging the PM: for a PM running "
                         "this as a background task")

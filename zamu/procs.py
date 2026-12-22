@@ -173,17 +173,25 @@ def analyse(procs: Iterable[Proc], trees: Mapping[str, tuple[str, str]],
     panes = pane_owners or {}
     claimed = claims or {}
     claimed_roots = claim_roots(ps, claimed)
+    sessions = [(key[len("session:"):], identity) for key, identity in known.items()
+                if key.startswith("session:")]
+    session_cache: dict[str, tuple[str, str, str] | None] = {}
 
     def session_identity(p: Proc) -> tuple[str, str, str] | None:
         # Only session ids get a loose argv/environment match. Worker ids may be short words
         # and are recognized only in their explicit zamu-worker token.
-        for key, identity in known.items():
-            if not key.startswith("session:"):
+        if p.key in session_cache:
+            return session_cache[p.key]
+        environ = p.environ or ""
+        for sid, identity in sessions:
+            if sid not in p.cmd and sid not in environ:
                 continue
-            sid = key[len("session:"):]
             pattern = rf"(?<![\w-]){re.escape(sid)}(?![\w-])"
-            if re.search(pattern, p.cmd) or re.search(pattern, p.environ or ""):
+            if ((sid in p.cmd and re.search(pattern, p.cmd)) or
+                    (sid in environ and re.search(pattern, environ))):
+                session_cache[p.key] = identity
                 return identity
+        session_cache[p.key] = None
         return None
 
     def worker_identity(p: Proc) -> tuple[tuple[str, str, str] | None, bool]:

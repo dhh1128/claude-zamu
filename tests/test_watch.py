@@ -7,12 +7,31 @@ import json
 import os
 from pathlib import Path
 
-from zamu import config, engine, store, watch
+from zamu import cli, config, engine, store, watch
 from zamu.coord import Coord
 
 from fakes import make_repo
 
 T0 = dt.datetime(2026, 10, 12, 12, 0, tzinfo=dt.timezone.utc)
+
+
+def test_watch_default_interval_limits_steady_cpu_share():
+    args = cli.build_parser().parse_args(['watch', '--once'])
+    assert args.interval == 75.0
+
+
+def test_watch_dry_run_is_one_read_only_snapshot_pass(tmp_path):
+    d = _setup(tmp_path, autolaunch=True, items=1)
+    before_plan = (d / 'plan.toml').read_bytes()
+    before_state = (d / 'state.json').read_bytes() if (d / 'state.json').exists() else None
+    c, ran = FakeCoord(), []
+    ticks = watch.dry_run(None, config.Config(max_workers=1), _world(c, ran))
+    assert len(ticks) == 1 and ticks[0].plan == 'p'
+    assert not ticks[0].launched and not c.msgs
+    assert not [a for a in ran if a[:2] == ['tmux', 'new-window']]
+    assert (d / 'plan.toml').read_bytes() == before_plan
+    assert ((d / 'state.json').read_bytes() if (d / 'state.json').exists() else None) == before_state
+    assert cli.build_parser().parse_args(['watch', '--dry-run']).dry_run
 
 
 class FakeCoord(Coord):
@@ -119,6 +138,47 @@ def test_oracle_edit_between_watch_passes_uses_the_new_text(tmp_path):
     events = [json.loads(line) for line in (d / "events.jsonl").read_text().splitlines()]
     completion = [e for e in events if e["what"] == "oracle" and e.get("ok") is True]
     assert completion[-1]["oracle"] == ["cmd:exit 0"]
+
+
+def test_removed_dependency_disappears_on_next_watch_pass(tmp_path):
+    d = _setup(tmp_path, autolaunch=False, items=2)
+    path = d / 'plan.toml'
+    path.write_text(path.read_text().replace('[items.i1]\n',
+                                             '[items.i1]\ndepends_on=["i0"]\n'))
+    engine.mark(watch.load(path, 'p'), d, engine.World(now=lambda: T0), 'i0',
+                'abandoned', 'superseded')
+    c, ran = FakeCoord(), []
+    before = watch.tick(d, config.load(), _world(c, ran), oracles_due=False, notify=False)
+    assert any('i1: stranded behind abandoned i0' in line for line in before.attention)
+
+    path.write_text(path.read_text().replace('depends_on=["i0"]\n', ''))
+    after = watch.tick(d, config.load(), _world(c, ran), oracles_due=False, notify=False)
+    assert not after.plan_changed
+    assert not any('stranded behind' in line for line in after.attention)
+    assert not any('stranded behind' in line for line in
+                   watch.render.summary(watch.load(path, 'p'), store.read(d),
+                                        config.load(), T0)['attention'])
+
+
+def test_unchanged_plan_without_workers_skips_quiet_pass_but_reloads_edit(tmp_path, monkeypatch):
+    d = _setup(tmp_path, autolaunch=False, items=1)
+    path = d / 'plan.toml'
+    c, ran = FakeCoord(), []
+    original = engine.pulse
+    calls = []
+
+    def counted(*args, **kwargs):
+        calls.append(1)
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(engine, 'pulse', counted)
+    first = watch.tick(d, config.load(), _world(c, ran), oracles_due=False, notify=False)
+    quiet = watch.tick(d, config.load(), _world(c, ran), oracles_due=False, notify=False)
+    assert not first.skipped and quiet.skipped and len(calls) == 1
+
+    path.write_text(path.read_text().replace('title="Item 0"', 'title="Renamed"'))
+    changed = watch.tick(d, config.load(), _world(c, ran), oracles_due=False, notify=False)
+    assert not changed.skipped and len(calls) == 2
 
 
 def test_oracle_edit_during_watch_pass_cannot_complete_from_old_text(tmp_path):
@@ -1006,6 +1066,46 @@ def test_watch_fills_three_plans_in_priority_order(tmp_path):
     assert not store.read(low)['items'].get('i0', {}).get('state')
     assert store.read(high)['items']['i0']['state'] == 'running'
     assert store.read(middle)['items']['i0']['state'] == 'running'
+
+
+def test_cycle_reuses_process_and_pane_probes_across_plans(tmp_path):
+    first = _other_plan(tmp_path, 'first')
+    second = _other_plan(tmp_path, 'second')
+    with store.transaction(first) as doc:
+        doc.setdefault('workers', {})['w1'] = {'worker': 'live', 'pane': '%91',
+                                               'session': 'session-1', 'items': ['i0']}
+    for d in (first, second):
+        with store.transaction(d) as doc:
+            doc['pm'] = {'repo': str(tmp_path), 'target': 'pm-x', 'status': 'live'}
+    scans, panes = [], []
+
+    class CountingCoord(Coord):
+        def __init__(self):
+            super().__init__()
+            self.boards = []
+
+        def board(self, repo):
+            self.boards.append(repo)
+            return []
+
+    coord = CountingCoord()
+
+    def world():
+        w = _world(coord, [])()
+        w.scan = lambda: scans.append(1) or []
+        w.pane_has_session = lambda pane, sid: panes.append((pane, sid)) or True
+        w.pane_pid = lambda pane: 91
+        return w
+
+    cfg = config.Config(max_workers=0, escalate='none')
+    watch.cycle(None, cfg, world, False, notify=False)
+    assert len(scans) == 1
+    assert panes == [('%91', 'session-1')]
+    assert len(coord.boards) == len(set(coord.boards))
+    prior_boards = len(coord.boards)
+    watch.cycle(None, cfg, world, True, notify=False)
+    assert len(scans) == 2
+    assert len(coord.boards) == 2 * prior_boards
 
 
 def test_busy_page_goes_only_to_plan_that_would_win_the_one_slot(tmp_path):

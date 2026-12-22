@@ -26,12 +26,15 @@ that a daemon needs keeping alive across reboots, is what systemd provides.
 from __future__ import annotations
 
 import datetime as dt
+import copy
 import fcntl
 import os
 import re
+import shutil
 import signal
+import tempfile
 import time
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any, Callable
 
@@ -131,6 +134,7 @@ class Tick:
     pass_holds: dict[str, str] = field(default_factory=dict)
     pass_engines: set[str] = field(default_factory=set)
     plan_changed: bool = False
+    skipped: bool = False
 
     @property
     def news(self) -> bool:
@@ -188,7 +192,13 @@ def tick(plan_dir: Path, cfg: config.Config, base_world: Callable[[], engine.Wor
         t.errors.append(f"plan does not load: {e}")
         return t
     t = Tick(plan.name)
-    w = world_for(store.read(plan_dir), cfg, base_world)
+    snap = store.read(plan_dir)
+    if (not oracles_due and plan.source_hash is not None and
+            snap.get("watch", {}).get("last_plan_hash") == plan.source_hash and
+            _dormant(plan, snap)):
+        t.skipped = True
+        return t
+    w = world_for(snap, cfg, base_world)
     pulsed = engine.pulse(plan, plan_dir, cfg, w, oracles_due=oracles_due,
                           notify_parks=False, notify_reports=False)
     if pulsed.get("plan_changed"):
@@ -209,6 +219,8 @@ def tick(plan_dir: Path, cfg: config.Config, base_world: Callable[[], engine.Wor
     with store.transaction(plan_dir) as doc:
         doc.get("watch", {}).pop("plan_change_aborts", None)
         doc.get("watch", {}).pop("plan_change_page_attempted", None)
+        if plan.source_hash is not None:
+            doc.setdefault("watch", {})["last_plan_hash"] = plan.source_hash
     t.changes += pulsed["changes"]
     t.rounds += pulsed.get("rounds", [])
     t.budget_readings = pulsed.get("budget_readings", {})
@@ -272,6 +284,25 @@ def tick(plan_dir: Path, cfg: config.Config, base_world: Callable[[], engine.Wor
     if finish:
         finish_tick(t, plan, plan_dir, cfg, w, notify)
     return t
+
+
+def _dormant(plan, doc: dict[str, Any]) -> bool:
+    """No worker or ready launch needs a quiet pass; oracle cadence still checks the plan."""
+    if doc.get("admit") or doc.get("watch", {}).get("busy_notified_at"):
+        # A timed admit hold must be rechecked, and a busy episode must be cleared before
+        # its next ready item can page again.
+        return False
+    if any(w.get("worker") not in ("dead", "retired") for w in
+           doc.get("workers", {}).values()):
+        return False
+    sts = graph.states(plan, doc)
+    if any(st in graph.PARKED for st in sts.values()):
+        return False
+    if any(sts.get(iid) in graph.ACTIVE and
+           any(doc.get("items", {}).get(iid, {}).get(k) for k in
+               ("session", "pane", "worktree", "wid")) for iid in plan.items):
+        return False
+    return not (plan.autolaunch and graph.launchable(plan, sts))
 
 
 def finish_tick(t: Tick, plan, plan_dir: Path, cfg: config.Config,
@@ -434,11 +465,46 @@ def cycle(ref: str | None, cfg: config.Config, base_world: Callable[[], engine.W
           force_oracles: set[str] | None = None) -> list[Tick]:
     """Pulse every plan, then allocate this tick's free slots across all ready work."""
     force_oracles = force_oracles or set()
+    # A World is made for each plan. Its physical probes describe the same machine within
+    # this pass, so share their readings. In particular, /proc and pane ownership were
+    # re-read for every plan and every registered worker in worker_process_owners.
+    first_world: engine.World | None = None
+    readings: dict[tuple[str, tuple], Any] = {}
+    boards: dict[str, list[dict] | None] = {}
+
+    def shared_world() -> engine.World:
+        nonlocal first_world
+        w = base_world()
+        if first_world is None:
+            first_world = w
+            w.coord = copy.copy(w.coord)
+            original_board = w.coord.board
+
+            def cached_board(repo: str):
+                if repo not in boards:
+                    boards[repo] = original_board(repo)
+                return boards[repo]
+
+            w.coord.board = cached_board
+        else:
+            w.coord = first_world.coord
+        for name in ("scan", "pane_pids", "pane_pid", "pane_has_session", "pane_exists"):
+            original = getattr(w, name)
+
+            def cached(*args, _name=name, _original=original):
+                key = (_name, args)
+                if key not in readings:
+                    readings[key] = _original(*args)
+                return readings[key]
+
+            setattr(w, name, cached)
+        return w
+
     if ref:
         ticks = []
         for d in plan_dirs(ref):
             try:
-                ticks.append(tick(d, cfg, base_world, oracles_due or d.name in force_oracles,
+                ticks.append(tick(d, cfg, shared_world, oracles_due or d.name in force_oracles,
                                   notify))
             except (store.StoreError, TimeoutError, OSError) as e:
                 ticks.append(Tick(d.name, errors=[str(e)]))
@@ -446,12 +512,15 @@ def cycle(ref: str | None, cfg: config.Config, base_world: Callable[[], engine.W
     entries = []
     for d in plan_dirs(None):
         try:
-            t = tick(d, cfg, base_world, oracles_due or d.name in force_oracles, False,
+            t = tick(d, cfg, shared_world, oracles_due or d.name in force_oracles, False,
                      launch=False, finish=False)
+            if t.skipped:
+                entries.append((d, None, None, t))
+                continue
             if t.plan_changed and notify:
-                _notify_plan_change(t, d, world_for(store.read(d), cfg, base_world))
+                _notify_plan_change(t, d, world_for(store.read(d), cfg, shared_world))
             plan = load(d / "plan.toml", name=d.name) if not t.errors and not t.plan_changed else None
-            w = world_for(store.read(d), cfg, base_world) if plan else None
+            w = world_for(store.read(d), cfg, shared_world) if plan else None
             entries.append((d, plan, w, t))
         except (store.StoreError, TimeoutError, OSError) as e:
             entries.append((d, None, None, Tick(d.name, errors=[str(e)])))
@@ -601,6 +670,48 @@ def plan_dirs(ref: str | None) -> list[Path]:
     if ref:
         return [config.resolve_plan_dir(ref)]
     return [config.plans_dir() / n for n in config.known_plans()]
+
+
+def dry_run(ref: str | None, cfg: config.Config,
+            base_world: Callable[[], engine.World]) -> list[Tick]:
+    """Profile one quiet pass on a disposable copy of real plan state, without delivery."""
+    source_home = config.home()
+    names = ([config.resolve_plan_dir(ref).name] if ref else config.known_plans())
+    sources = {name: config.resolve_plan_dir(ref) if ref else config.plans_dir() / name
+               for name in names}
+    with tempfile.TemporaryDirectory(prefix="zamu-watch-dry-", dir=source_home.parent) as tmp:
+        snapshot = Path(tmp)
+        for name, source in sources.items():
+            target = snapshot / "plans" / name
+            target.mkdir(parents=True)
+            for filename in ("plan.toml", "state.json"):
+                path = source / filename
+                if path.exists():
+                    shutil.copy2(path, target / filename)
+        original_home = os.environ.get("ZAMU_HOME")
+        os.environ["ZAMU_HOME"] = str(snapshot)
+        safe_cfg = replace(cfg, max_workers=0, escalate="none", admission=(), budgets={},
+                           pr_tell_workers=False, park_after_minutes=1e9)
+
+        def safe_world() -> engine.World:
+            w = base_world()
+            w.coord = copy.copy(w.coord)
+            w.coord.msg = lambda *args, **kwargs: (True, "")
+            w.coord.ask_add = lambda *args, **kwargs: (True, "")
+            w.coord.ask_dissolve = lambda *args, **kwargs: (True, "")
+            w.run = lambda argv: (2, "", "dry run: command disabled")
+            w.oracle_run = lambda argv, cwd, timeout: (2, "dry run: oracle disabled")
+            w.admit_run = lambda argv, cwd, timeout, env: (2, "", "dry run: hook disabled")
+            w.pane_send = lambda pane, text: False
+            return w
+
+        try:
+            return cycle(names[0] if ref else None, safe_cfg, safe_world, False, notify=False)
+        finally:
+            if original_home is None:
+                os.environ.pop("ZAMU_HOME", None)
+            else:
+                os.environ["ZAMU_HOME"] = original_home
 
 
 class AlreadyRunning(RuntimeError):
